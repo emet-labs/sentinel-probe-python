@@ -1,0 +1,127 @@
+"""ProbeClient — owns the Probe's filter state and builds decision requests against it.
+
+Go analog of sdk/go/client/client.go.
+
+Safe for concurrent use: all mutable state lives behind FilterStore's lock.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Optional
+
+from sentinel_probe_sdk.client.filter_store import FilterStore
+
+if TYPE_CHECKING:
+    pass
+
+
+@dataclass
+class Config:
+    """The Probe's identity and the Sentinel it talks to.
+
+    Analog of the Go SDK's ``Config`` struct.
+
+    Attributes:
+        source_handle: The Probe's source_handle, used in ``DecideRequest.source_handle``.
+        sentinel_base_url: The Sentinel decision endpoint base URL. The SDK never reads it
+            — the decider passed to ``ProbeClient`` is what carries requests, and it already
+            holds its own base URL. The field exists for parity with the reference's
+            ``ProbeClientConfig.sentinelBaseUrl``, which is equally inert there.
+        initial_filter: Optionally seeds the store before the first push, e.g. from a
+            local cache.
+    """
+
+    source_handle: str
+    sentinel_base_url: str = ""
+    initial_filter: Optional[object] = None
+
+
+class ProbeClient:
+    """Owns the Probe's filter state and builds decision requests against it.
+
+    Safe for concurrent use: all mutable state lives behind ``FilterStore``.
+    """
+
+    def __init__(self, config: Config, decider):
+        """Build a ProbeClient.
+
+        ``decider`` is a REQUIRED parameter with no default: a silently-defaulted transport
+        hides a misconfigured endpoint until the first enforcement call. Pass
+        ``SentinelClient(...)`` in production and a stub in tests.
+        """
+        self._config = config
+        self._decider = decider
+        self._store = FilterStore(config.initial_filter)
+
+    def current_filter(self):
+        """Return the EventFilter for this source, or ``None`` before the first refresh.
+
+        The reference is stable until the next ``set_filter``.
+        """
+        return self._store.get()
+
+    def acknowledged_epoch(self) -> Optional[int]:
+        """Return the held filter epoch, the value a Probe stamps into
+        ``ProducerEvent.acknowledged_filter_epoch``.
+
+        ``None`` means no epoch is held; it does not mean 0.
+        """
+        return self._store.epoch()
+
+    def set_filter(self, filter) -> bool:
+        """Swap in a new EventFilter, reporting whether the store was actually updated.
+
+        Where the new filter comes from is out of SDK scope: in v1 Sentinel pushes filters
+        (ADR-0006) and no push RPC exists in decision.proto, so the host calls
+        ``set_filter`` when a push arrives.
+        """
+        return self._store.set(filter)
+
+    def refresh_on_epoch(self, new_epoch: Optional[int]) -> bool:
+        """Report whether an announced epoch warrants fetching a new filter."""
+        return self._store.should_refresh(new_epoch)
+
+    def build_decide_request(
+        self,
+        event,
+        request_id: str,
+        idempotency_key: str,
+        remaining_budget_ns: Optional[int],
+    ):
+        """Build a DecideRequest against the held filter epoch.
+
+        The event must already have been projected by ``apply_filter``; this method does
+        not project, exactly as the reference does not. ``remaining_budget_ns`` is ``None``
+        when the caller set no latency budget.
+        """
+        from sentinel.probe.v1 import decision_pb2
+
+        request = decision_pb2.DecideRequest()
+        request.request_id = request_id
+        request.idempotency_key = idempotency_key
+        request.source_handle = self._config.source_handle
+        epoch = self._store.epoch()
+        if epoch is not None:
+            request.filter_epoch = epoch
+        request.producer_event.CopyFrom(event)
+        if remaining_budget_ns is not None:
+            request.remaining_transport_budget_nanoseconds = remaining_budget_ns
+        return request
+
+    def decider(self):
+        """Expose the decision client so the enforcement gate can call it."""
+        return self._decider
+
+    def source_handle(self) -> str:
+        """Return the configured source handle, which the enforcement gate stamps into
+        every DecideRequest."""
+        return self._config.source_handle
+
+    def decide_func(self) -> Callable:
+        """Adapt this client's decider to the shape the enforcement gate's ``Decide``
+        dependency expects, so a host does not have to write the Connect envelope wrapping
+        by hand."""
+        from sentinel_probe_sdk.client.transport import decide_func
+
+        return decide_func(self._decider)

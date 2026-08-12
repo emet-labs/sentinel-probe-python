@@ -1,0 +1,566 @@
+"""test_gate — mirrors sdk/go/enforcement/gate_test.go."""
+
+import pytest
+from helpers import MockDecider, make_decision, make_response
+from sentinel.model.v1 import event_pb2, filter_pb2
+from sentinel.probe.v1 import decision_pb2
+
+from sentinel_probe_sdk.enforcement.gate import (
+    Deps,
+    GateOutcomeKind,
+    Options,
+    gate,
+)
+
+TEST_KIND = "transfer.initiated"
+TEST_EPOCH = 5
+
+TEST_OPTIONS = Options(
+    source_handle="gateway.tool-calls",
+    request_id="req-1",
+    idempotency_key="idem-1",
+)
+
+_ACTION_PERMIT = decision_pb2.DecisionAction.Value("DECISION_ACTION_PERMIT")
+_ACTION_DENY = decision_pb2.DecisionAction.Value("DECISION_ACTION_DENY")
+_ACTION_DEFER = decision_pb2.DecisionAction.Value("DECISION_ACTION_DEFER")
+_ACTION_UNSPECIFIED = decision_pb2.DecisionAction.Value("DECISION_ACTION_UNSPECIFIED")
+
+_FAIL_OPEN = filter_pb2.FailMode.Value("FAIL_MODE_OPEN")
+_FAIL_CLOSED = filter_pb2.FailMode.Value("FAIL_MODE_CLOSED")
+_FAIL_UNSPECIFIED = filter_pb2.FailMode.Value("FAIL_MODE_UNSPECIFIED")
+_DELIVERY_ASK = filter_pb2.DeliveryMode.Value("DELIVERY_MODE_ASK_AND_BLOCK")
+_DELIVERY_SHIP = filter_pb2.DeliveryMode.Value("DELIVERY_MODE_SHIP_ASYNC")
+
+
+def _make_event(kind):
+    e = event_pb2.ProducerEvent()
+    e.id = "evt-1"
+    e.kind = kind
+    e.schema_version = "sentinel.model.v1"
+    return e
+
+
+def _make_spec(spec_id, kinds, fail_mode, delivery_mode):
+    s = filter_pb2.SpecificationFilter(
+        specification_id=spec_id,
+        specification_version="1.0.0",
+    )
+    s.event_match.event_kinds.extend(kinds)
+    s.event_match.delivery_mode = delivery_mode
+    s.fail_mode = fail_mode
+    return s
+
+
+def _ask_and_block_spec():
+    return _make_spec("spec-1", [TEST_KIND], _FAIL_OPEN, _DELIVERY_ASK)
+
+
+def _closed_ask_and_block_spec():
+    return _make_spec("spec-1", [TEST_KIND], _FAIL_CLOSED, _DELIVERY_ASK)
+
+
+def _ship_async_spec():
+    return _make_spec("spec-1", [TEST_KIND], _FAIL_OPEN, _DELIVERY_SHIP)
+
+
+def _make_filter(epoch, *specs):
+    f = filter_pb2.EventFilter()
+    if epoch is not None:
+        f.epoch = epoch
+    f.specifications.extend(specs)
+    return f
+
+
+def _make_deps(mock, now_ns, accepted=None):
+    if accepted is None:
+
+        def _default_accepted(spec):
+            return _FAIL_OPEN
+
+        accepted = _default_accepted
+    return Deps(
+        decide=mock.decide,
+        now_monotonic_ns=lambda: now_ns,
+        accepted_fail_mode_for=accepted,
+    )
+
+
+def _always_closed(spec):
+    return _FAIL_CLOSED
+
+
+def _always_open(spec):
+    return _FAIL_OPEN
+
+
+def test_permit():
+    mock = MockDecider(response=make_response(_ACTION_PERMIT))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.PERMIT
+    assert outcome.filter_epoch == TEST_EPOCH
+    assert outcome.kind.permitted is True
+
+
+def test_deny():
+    mock = MockDecider(response=make_response(_ACTION_DENY))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.DENY
+    assert not outcome.kind.permitted
+
+
+def test_defer_with_budget_remaining():
+    mock = MockDecider(response=make_response(_ACTION_DEFER))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.DEFER
+    assert not outcome.kind.permitted
+
+
+def test_defer_budget_exhausted_fails_open():
+    mock = MockDecider(response=make_response(_ACTION_DEFER))
+    deps = _make_deps(mock, 0, None)
+    calls = [0]
+
+    def _now():
+        calls[0] += 1
+        if calls[0] == 1:
+            return 0  # at entry: budget remains, so the ask happens
+        return 10000  # after the response: budget is gone
+
+    deps.now_monotonic_ns = _now
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        deps,
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+    assert outcome.reason == "defer-budget-exhausted"
+    assert mock.call_count() == 1
+
+
+def test_defer_budget_exhausted_fails_closed_when_contracted():
+    mock = MockDecider(response=make_response(_ACTION_DEFER))
+    deps = _make_deps(mock, 0, _always_closed)
+    calls = [0]
+
+    def _now():
+        calls[0] += 1
+        if calls[0] == 1:
+            return 0
+        return 10000
+
+    deps.now_monotonic_ns = _now
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _closed_ask_and_block_spec()),
+        10000,
+        deps,
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_CLOSED_DENY
+
+
+def test_transport_error_fails_open_by_default():
+    mock = MockDecider(error=Exception("connection refused"))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+    assert outcome.reason == "transport-error: connection refused"
+
+
+def test_transport_error_fails_closed_when_contracted():
+    mock = MockDecider(error=Exception("connection refused"))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _closed_ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, _always_closed),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_CLOSED_DENY
+
+
+def test_fail_closed_requires_an_accepted_contract():
+    mock = MockDecider(error=Exception("connection refused"))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _closed_ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )  # declared CLOSED, contract not accepted
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+
+
+def test_nil_accepted_fail_mode_for_panics():
+    mock = MockDecider(error=Exception("connection refused"))
+    deps = Deps(decide=mock.decide, now_monotonic_ns=lambda: 0)
+    with pytest.raises(ValueError, match="Deps.AcceptedFailModeFor is required"):
+        gate(
+            _make_event(TEST_KIND),
+            _make_filter(TEST_EPOCH, _closed_ask_and_block_spec()),
+            10000,
+            deps,
+            TEST_OPTIONS,
+        )
+
+
+def test_without_enforcing_specs_needs_no_contract_source():
+    mock = MockDecider()
+    deps = Deps(decide=mock.decide, now_monotonic_ns=lambda: 0)
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ship_async_spec()),
+        10000,
+        deps,
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.PERMIT
+
+    outcome2 = gate(_make_event(TEST_KIND), None, 10000, Deps(), TEST_OPTIONS)
+    assert outcome2.kind == GateOutcomeKind.NO_FILTER
+
+
+def test_aggregate_fail_closed_wins():
+    mock = MockDecider(error=Exception("connection refused"))
+    open_spec = _make_spec("open-spec", [TEST_KIND], _FAIL_OPEN, _DELIVERY_ASK)
+    closed_spec = _make_spec("closed-spec", [TEST_KIND], _FAIL_CLOSED, _DELIVERY_ASK)
+
+    def accepted(spec):
+        if spec.specification_id == "closed-spec":
+            return _FAIL_CLOSED
+        return _FAIL_OPEN
+
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, open_spec, closed_spec),
+        10000,
+        _make_deps(mock, 0, accepted),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_CLOSED_DENY
+
+
+def test_unspecified_fail_mode_is_open():
+    mock = MockDecider(error=Exception("connection refused"))
+    spec = _make_spec("spec-1", [TEST_KIND], _FAIL_UNSPECIFIED, _DELIVERY_ASK)
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, spec),
+        10000,
+        _make_deps(mock, 0, _always_closed),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+
+
+def test_ship_async_specs_are_permitted_without_asking():
+    mock = MockDecider()
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ship_async_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.PERMIT
+    assert mock.call_count() == 0
+    assert outcome.filter_epoch == TEST_EPOCH
+
+
+def test_non_selecting_spec_is_not_enforcing():
+    mock = MockDecider()
+    other = _make_spec("spec-1", ["approval.granted"], _FAIL_CLOSED, _DELIVERY_ASK)
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, other),
+        10000,
+        _make_deps(mock, 0, _always_closed),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.PERMIT
+    assert mock.call_count() == 0
+
+
+def test_budget_exhausted_skips_decide():
+    mock = MockDecider(response=make_response(_ACTION_PERMIT))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 10000, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+    assert outcome.reason == "budget-exhausted"
+    assert mock.call_count() == 0
+
+
+def test_budget_already_past_deadline_skips_decide():
+    mock = MockDecider()
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 99999, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+    assert mock.call_count() == 0
+
+
+def test_unspecified_action_is_not_a_blind_permit():
+    mock = MockDecider(response=make_response(_ACTION_UNSPECIFIED))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+    assert outcome.reason == "unspecified-action"
+
+
+def test_unspecified_action_fails_closed_when_contracted():
+    mock = MockDecider(response=make_response(_ACTION_UNSPECIFIED))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _closed_ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, _always_closed),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_CLOSED_DENY
+
+
+def test_unknown_action_is_not_a_blind_permit():
+    mock = MockDecider(
+        response=make_response(decision_pb2.DecisionAction.Value("DECISION_ACTION_PERMIT"))
+    )
+    # Simulate an unknown action by creating a response with an int action
+    resp = decision_pb2.DecideResponse(request_id="mock", action=99)
+    mock = MockDecider(response=resp)
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+
+
+def test_budget_comes_from_the_injected_clock():
+    mock = MockDecider(response=make_response(_ACTION_PERMIT))
+    gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 5000, None),
+        TEST_OPTIONS,
+    )
+    request = mock.last_request()
+    assert request is not None
+    assert request.HasField("remaining_transport_budget_nanoseconds")
+    assert request.remaining_transport_budget_nanoseconds == 5000
+
+
+def test_without_budget_permits():
+    mock = MockDecider(response=make_response(_ACTION_PERMIT))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        None,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.PERMIT
+    assert not mock.last_request().HasField("remaining_transport_budget_nanoseconds")
+
+
+def test_without_budget_defers_indefinitely():
+    mock = MockDecider(response=make_response(_ACTION_DEFER))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        None,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.DEFER
+
+
+def test_without_budget_transport_error_fails_open():
+    mock = MockDecider(error=Exception("timeout"))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        None,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+
+
+def test_no_filter_held():
+    mock = MockDecider()
+    outcome = gate(_make_event(TEST_KIND), None, 10000, _make_deps(mock, 0, None), TEST_OPTIONS)
+    assert outcome.kind == GateOutcomeKind.NO_FILTER
+    assert outcome.filter_epoch is None
+    assert mock.call_count() == 0
+
+
+def test_filter_without_epoch_is_no_filter():
+    mock = MockDecider()
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(None, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.NO_FILTER
+    assert mock.call_count() == 0
+
+
+def test_epoch_zero_is_a_filter():
+    mock = MockDecider(response=make_response(_ACTION_DENY))
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(0, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.DENY
+    assert outcome.filter_epoch == 0
+    assert mock.last_request().HasField("filter_epoch")
+
+
+def test_request_carries_identifiers_and_event():
+    mock = MockDecider(response=make_response(_ACTION_PERMIT))
+    event = _make_event(TEST_KIND)
+    options = Options(
+        source_handle="gateway.tool-calls",
+        request_id="req-1",
+        idempotency_key="idem-key-42",
+    )
+    gate(
+        event,
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        options,
+    )
+    request = mock.last_request()
+    assert request.idempotency_key == "idem-key-42"
+    assert request.request_id == "req-1"
+    assert request.source_handle == "gateway.tool-calls"
+    assert request.producer_event.id == "evt-1"
+    assert request.HasField("filter_epoch")
+    assert request.filter_epoch == TEST_EPOCH
+
+
+def test_audits_filter_epoch_in_every_outcome():
+    epoch = 42
+    cases = [
+        ("permit", MockDecider(response=make_response(_ACTION_PERMIT))),
+        ("deny", MockDecider(response=make_response(_ACTION_DENY))),
+        ("defer", MockDecider(response=make_response(_ACTION_DEFER))),
+        ("unspecified", MockDecider(response=make_response(_ACTION_UNSPECIFIED))),
+        ("transport error", MockDecider(error=Exception("boom"))),
+    ]
+    for name, mock in cases:
+        outcome = gate(
+            _make_event(TEST_KIND),
+            _make_filter(epoch, _ask_and_block_spec()),
+            10000,
+            _make_deps(mock, 0, None),
+            TEST_OPTIONS,
+        )
+        assert outcome.filter_epoch == epoch, f"{name}: FilterEpoch = {outcome.filter_epoch}"
+        assert outcome.reason != "", f"{name}: Reason must be populated (D15)"
+
+
+def test_surfaces_specification_decisions():
+    reason = decision_pb2.UnresolvedReason.Value("UNRESOLVED_REASON_EVIDENCE_GAP")
+    mock = MockDecider(
+        response=make_response(
+            _ACTION_DEFER,
+            make_decision("spec-1", _ACTION_DEFER, reason),
+        )
+    )
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.DEFER
+    assert len(outcome.specifications) == 1
+    d = outcome.specifications[0]
+    assert d.specification_id == "spec-1"
+    assert d.HasField("unresolved_reason")
+    assert d.unresolved_reason == reason
+
+
+def test_surfaces_specification_decisions_on_fail_mode():
+    reason = decision_pb2.UnresolvedReason.Value("UNRESOLVED_REASON_TIMEOUT")
+    mock = MockDecider(
+        response=make_response(
+            _ACTION_UNSPECIFIED,
+            make_decision("spec-1", _ACTION_UNSPECIFIED, reason),
+        )
+    )
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        10000,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+    assert len(outcome.specifications) == 1
+    assert outcome.specifications[0].HasField("unresolved_reason")
+
+
+def test_outcome_kind_str():
+    cases = {
+        GateOutcomeKind.PERMIT: "permit",
+        GateOutcomeKind.DENY: "deny",
+        GateOutcomeKind.DEFER: "defer",
+        GateOutcomeKind.FAIL_OPEN_PERMIT: "fail-open-permit",
+        GateOutcomeKind.FAIL_CLOSED_DENY: "fail-closed-deny",
+        GateOutcomeKind.NO_FILTER: "no-filter",
+        GateOutcomeKind.UNSPECIFIED: "unspecified",
+    }
+    for kind, want in cases.items():
+        assert str(kind) == want, f"str({kind}) = {str(kind)}, want {want}"
+    assert not GateOutcomeKind.UNSPECIFIED.permitted

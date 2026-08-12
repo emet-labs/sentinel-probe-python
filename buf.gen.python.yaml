@@ -1,0 +1,21 @@
+# Python-only codegen for the Probe SDK.
+#
+# Deliberately NOT the repo-root buf.gen.yaml: this runs only the Python plugin and roots
+# its output at sdk/python/gen/ (gitignored). BSR's remote plugin
+# buf.build/protocolbuffers/python:v33.4 is used exclusively — NOT local protoc, whose
+# v35.1 output requires protobuf>=7.35 and Python 3.10+, both incompatible with this SDK's
+# 3.9 floor and protobuf~=6.33 pin. See ADR in pyproject.toml for details.
+#
+# No managed-mode overrides are needed for Python: the plugin derives output paths and
+# inter-file imports from the proto `package` directive, so sentinel/model/v1/common.proto
+# becomes sentinel/model/v1/common_pb2.py with imports like
+# `from sentinel.model.v1 import common_pb2`. Putting sdk/python/gen/ on sys.path (done by
+# conftest.py for tests and by the build for installed use) resolves those imports.
+version: v2
+clean: true
+inputs:
+  - directory: proto
+plugins:
+  - remote: buf.build/protocolbuffers/python:v33.4
+    revision: 1
+    out: sdk/python/gen

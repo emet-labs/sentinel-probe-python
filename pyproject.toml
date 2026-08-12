@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentinel-probe-sdk"
+version = "0.1.0"
+description = "Python Probe SDK for Sentinel — filter projection, enforcement gate, emission, and probe-client."
+requires-python = ">=3.9"
+license = { text = "Proprietary" }
+authors = [{ name = "Emet Labs" }]
+dependencies = [
+    # Matches BSR plugin buf.build/protocolbuffers/python:v33.4 generator output.
+    # Local protoc (v35.1) generates code requiring protobuf>=7.35 (Python 3.10+),
+    # which is incompatible with this SDK's 3.9 floor. The BSR plugin is used exclusively.
+    "protobuf~=6.33",
+    "httpx>=0.27",
+    "opentelemetry-sdk>=1.28",
+    "opentelemetry-api>=1.28",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "hypothesis>=6.100",
+    "ruff>=0.6",
+]
+
+# connectrpc (the real Connect library for Python, 0.11.1 on PyPI) requires Python >=3.10,
+# incompatible with the 3.9 pin. A hand-written httpx transport is the pragmatic choice.
+# Revisit when the floor moves to 3.10+.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+# Keep the default ruleset broad but not noisy. E501 is handled by the formatter.
+select = ["E", "F", "W", "I", "UP", "B"]
+# Python 3.9 does not have `X | Y` union syntax or `match` statements.
+ignore = ["E501", "UP045", "UP006", "UP035"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["sentinel_probe_sdk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.hypothesis]
+# Pinned seed for deterministic property tests (ADR-0019: hermetic, no wall clock).
+seed = 0
