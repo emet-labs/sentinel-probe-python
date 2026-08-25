@@ -145,7 +145,7 @@ def test_defer_budget_exhausted_fails_open():
 
     def _now():
         calls[0] += 1
-        if calls[0] == 1:
+        if calls[0] <= 2:
             return 0  # at entry: budget remains, so the ask happens
         return 10000  # after the response: budget is gone
 
@@ -169,7 +169,7 @@ def test_defer_budget_exhausted_fails_closed_when_contracted():
 
     def _now():
         calls[0] += 1
-        if calls[0] == 1:
+        if calls[0] <= 2:
             return 0
         return 10000
 

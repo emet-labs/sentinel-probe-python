@@ -112,6 +112,9 @@ def _ask_and_block_spec():
     s.event_match.event_kinds.append(TEST_KIND)
     s.event_match.delivery_mode = _DELIVERY_ASK
     s.fail_mode = _FAIL_OPEN
+    s.evaluation_mode = filter_pb2.EvaluationMode.Value("EVALUATION_MODE_ENFORCE")
+    s.readiness = filter_pb2.Readiness.Value("READINESS_ACTIVE")
+    s.latency_budget_nanoseconds = 10000
     return s
 
 
