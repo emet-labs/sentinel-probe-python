@@ -11,6 +11,7 @@ from sentinel_probe_sdk.enforcement.gate import (
     Options,
     gate,
 )
+from sentinel_probe_sdk.enforcement.budget import remaining_transport_budget_ns
 
 TEST_KIND = "transfer.initiated"
 TEST_EPOCH = 5
@@ -601,3 +602,16 @@ def test_missing_eligible_budget_exhausts_without_clock_or_decide():
     assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
     assert clock_calls == 0
     assert mock.call_count() == 0
+
+
+@pytest.mark.parametrize(
+    ("deadline", "now", "want"),
+    [
+        (-(1 << 63) + 4, (1 << 63) - 6, 10),
+        (-(1 << 63), 0, 0),
+        ((1 << 64) + 5, (1 << 64) - 5, 10),
+        (-(1 << 64) + 5, -(1 << 64) - 5, 10),
+    ],
+)
+def test_budget_normalizes_low_word_and_rejects_half_range(deadline, now, want):
+    assert remaining_transport_budget_ns(deadline, now) == want
