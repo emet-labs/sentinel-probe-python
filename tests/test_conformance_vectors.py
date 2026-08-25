@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 from sentinel.model.v1 import common_pb2, event_pb2, filter_pb2
+from sentinel.probe.v1 import decision_pb2
 
 from sentinel_probe_sdk._internal.specmatch import selects
+from sentinel_probe_sdk.enforcement.gate import Deps, Options, gate
 from sentinel_probe_sdk.int128 import from_big_int, to_big_int
 
 ROOT = Path(__file__).resolve().parents[3] / "testdata" / "probe-sdk-conformance"
@@ -105,3 +107,101 @@ def test_int128_vectors_assert_words_and_independent_decode():
         assert encoded.low == int(vector["low"]), vector["id"]
         words = common_pb2.Int128(high=int(vector["high"]), low=int(vector["low"]))
         assert to_big_int(words) == value, vector["id"]
+
+
+def test_enforcement_gate_vectors_execute_production_gate():
+    suite = load("enforcement-gate-v1.json")
+    actions = {
+        "permit": "DECISION_ACTION_PERMIT",
+        "deny": "DECISION_ACTION_DENY",
+        "defer": "DECISION_ACTION_DEFER",
+        "unspecified": "DECISION_ACTION_UNSPECIFIED",
+    }
+    outcome_names = {
+        "no-filter": "NO_FILTER",
+        "permit": "PERMIT",
+        "deny": "DENY",
+        "defer": "DEFER",
+        "fail-open-permit": "FAIL_OPEN_PERMIT",
+        "fail-closed-deny": "FAIL_CLOSED_DENY",
+    }
+    for vector in suite["cases"]:
+        event = event_pb2.ProducerEvent(id="fixture-event", kind=vector["event"]["kind"])
+        fixture_filter = vector["filter"]
+        event_filter = None
+        accepted = {}
+        if fixture_filter is not None:
+            event_filter = filter_pb2.EventFilter(epoch=int(fixture_filter["epoch"]))
+            for fixture_spec in fixture_filter["specifications"]:
+                spec = event_filter.specifications.add(
+                    specification_id=fixture_spec["id"],
+                    fail_mode=filter_pb2.FailMode.Value(
+                        "FAIL_MODE_CLOSED"
+                        if fixture_spec["fail_mode"] == "closed"
+                        else "FAIL_MODE_OPEN"
+                    ),
+                )
+                spec.event_match.event_kinds.extend(fixture_spec["event_kinds"])
+                spec.event_match.delivery_mode = filter_pb2.DeliveryMode.Value(
+                    "DELIVERY_MODE_ASK_AND_BLOCK"
+                    if fixture_spec["delivery_mode"] == "ask_and_block"
+                    else "DELIVERY_MODE_SHIP_ASYNC"
+                )
+                accepted[fixture_spec["id"]] = filter_pb2.FailMode.Value(
+                    "FAIL_MODE_CLOSED"
+                    if fixture_spec["accepted_fail_mode"] == "closed"
+                    else "FAIL_MODE_OPEN"
+                )
+        reads = iter(int(value) for value in vector["clock_reads_ns"])
+        used_reads = []
+        requests = []
+
+        case_id = vector["id"]
+        decider_result = vector["decider"]["result"]
+
+        def now(script=reads, consumed=used_reads, current_id=case_id):
+            try:
+                value = next(script)
+            except StopIteration as exc:
+                raise AssertionError(f"{current_id}: exhausted clock script") from exc
+            consumed.append(value)
+            return value
+
+        def decide(request, calls=requests, result=decider_result):
+            calls.append(request)
+            if result == "transport_error":
+                return None, RuntimeError("fixture-transport-error")
+            action = decision_pb2.DecisionAction.Value(actions[result])
+            return decision_pb2.DecideResponse(action=action), None
+
+        result = gate(
+            event,
+            event_filter,
+            None if vector["local_deadline_ns"] is None else int(vector["local_deadline_ns"]),
+            Deps(
+                decide=decide,
+                now_monotonic_ns=now,
+                accepted_fail_mode_for=lambda spec, modes=accepted: modes[spec.specification_id],
+            ),
+            Options(
+                source_handle="fixture-source",
+                request_id="fixture-request",
+                idempotency_key="fixture-idempotency",
+            ),
+        )
+        assert result.kind.name == outcome_names[vector["expected"]["kind"]], vector["id"]
+        assert len(requests) == vector["expected"]["decide_calls"], vector["id"]
+        assert len(used_reads) == len(vector["clock_reads_ns"]), vector["id"]
+        with pytest.raises(StopIteration):
+            next(reads)
+        if requests:
+            request = requests[0]
+            assert request.request_id == "fixture-request"
+            assert request.idempotency_key == "fixture-idempotency"
+            assert request.source_handle == "fixture-source"
+            assert request.producer_event == event
+            expected_budget = vector["expected"].get("remaining_transport_budget_ns")
+            if expected_budget is None:
+                assert not request.HasField("remaining_transport_budget_nanoseconds")
+            else:
+                assert request.remaining_transport_budget_nanoseconds == int(expected_budget)
