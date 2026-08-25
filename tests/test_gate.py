@@ -572,15 +572,30 @@ def test_outcome_kind_str():
 
 def test_inactive_entries_are_excluded():
     cases = [
-        (filter_pb2.EvaluationMode.Value("EVALUATION_MODE_SHADOW"), filter_pb2.Readiness.Value("READINESS_ACTIVE")),
-        (filter_pb2.EvaluationMode.Value("EVALUATION_MODE_DETECT"), filter_pb2.Readiness.Value("READINESS_ACTIVE")),
-        (filter_pb2.EvaluationMode.Value("EVALUATION_MODE_ENFORCE"), filter_pb2.Readiness.Value("READINESS_WARMING")),
+        (
+            filter_pb2.EvaluationMode.Value("EVALUATION_MODE_SHADOW"),
+            filter_pb2.Readiness.Value("READINESS_ACTIVE"),
+        ),
+        (
+            filter_pb2.EvaluationMode.Value("EVALUATION_MODE_DETECT"),
+            filter_pb2.Readiness.Value("READINESS_ACTIVE"),
+        ),
+        (
+            filter_pb2.EvaluationMode.Value("EVALUATION_MODE_ENFORCE"),
+            filter_pb2.Readiness.Value("READINESS_WARMING"),
+        ),
     ]
     for mode, readiness in cases:
         spec = _closed_ask_and_block_spec()
         spec.evaluation_mode, spec.readiness = mode, readiness
         mock = MockDecider()
-        outcome = gate(_make_event(TEST_KIND), _make_filter(TEST_EPOCH, spec), None, _make_deps(mock, 0, None), TEST_OPTIONS)
+        outcome = gate(
+            _make_event(TEST_KIND),
+            _make_filter(TEST_EPOCH, spec),
+            None,
+            _make_deps(mock, 0, None),
+            TEST_OPTIONS,
+        )
         assert outcome.kind == GateOutcomeKind.PERMIT
         assert mock.call_count() == 0
 

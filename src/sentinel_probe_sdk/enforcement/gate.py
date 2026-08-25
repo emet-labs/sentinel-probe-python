@@ -182,7 +182,10 @@ def gate(
     # 3. Aggregate fail mode: fail-closed wins.
     aggregate_fail_mode = _compute_aggregate_fail_mode(enforcing, deps)
 
-    budgets = [spec.latency_budget_nanoseconds if spec.HasField("latency_budget_nanoseconds") else 0 for spec in enforcing]
+    budgets = [
+        spec.latency_budget_nanoseconds if spec.HasField("latency_budget_nanoseconds") else 0
+        for spec in enforcing
+    ]
     if any(budget == 0 for budget in budgets):
         return _apply_fail_mode(aggregate_fail_mode, "budget-exhausted", filter_epoch, [])
     if deps.now_monotonic_ns is None:
@@ -306,9 +309,11 @@ def _is_enforceable(spec) -> bool:
     match = spec.event_match
     if match is None:
         return False
-    return (match.delivery_mode == _DELIVERY_MODE_ASK_AND_BLOCK and
-            spec.evaluation_mode == _EVALUATION_MODE_ENFORCE and
-            spec.readiness == _READINESS_ACTIVE)
+    return (
+        match.delivery_mode == _DELIVERY_MODE_ASK_AND_BLOCK
+        and spec.evaluation_mode == _EVALUATION_MODE_ENFORCE
+        and spec.readiness == _READINESS_ACTIVE
+    )
 
 
 def _describe_error(err) -> str:
