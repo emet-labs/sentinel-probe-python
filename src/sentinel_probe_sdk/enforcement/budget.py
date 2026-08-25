@@ -15,6 +15,12 @@ def remaining_transport_budget_ns(deadline_ns: int, now_ns: int) -> int:
     ``deadline_ns`` is a monotonic ABSOLUTE, computed by the caller at gate entry as
     ``now_monotonic_ns + latency_budget_ns``. ``now_ns`` is the current monotonic reading,
     injected. A passed deadline yields 0, never a negative budget.
+
+    .. deprecated::
+        Not called from ``gate()`` since the effective budget became a minimum over an
+        anchor+relative-budget pair (``remaining_budget_ns``, below) rather than a single
+        absolute deadline. Kept for API stability and exercised only by its own unit tests;
+        new code should use ``remaining_budget_ns``.
     """
     return monotonic_delta_ns(now_ns, deadline_ns) or 0
 
