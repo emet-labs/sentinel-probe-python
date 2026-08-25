@@ -394,7 +394,7 @@ def test_budget_comes_from_the_injected_clock():
     assert request.remaining_transport_budget_nanoseconds == 5000
 
 
-def test_without_budget_permits():
+def test_without_caller_budget_uses_specification_budget():
     mock = MockDecider(response=make_response(_ACTION_PERMIT))
     outcome = gate(
         _make_event(TEST_KIND),
@@ -404,7 +404,7 @@ def test_without_budget_permits():
         TEST_OPTIONS,
     )
     assert outcome.kind == GateOutcomeKind.PERMIT
-    assert not mock.last_request().HasField("remaining_transport_budget_nanoseconds")
+    assert mock.last_request().remaining_transport_budget_nanoseconds == 10000
 
 
 def test_without_budget_defers_indefinitely():
