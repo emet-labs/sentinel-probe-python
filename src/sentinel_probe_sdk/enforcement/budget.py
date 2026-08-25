@@ -16,7 +16,20 @@ def remaining_transport_budget_ns(deadline_ns: int, now_ns: int) -> int:
     ``now_monotonic_ns + latency_budget_ns``. ``now_ns`` is the current monotonic reading,
     injected. A passed deadline yields 0, never a negative budget.
     """
-    remaining = deadline_ns - now_ns
-    if remaining <= 0:
+    return monotonic_delta_ns(now_ns, deadline_ns) or 0
+
+
+_MASK = (1 << 64) - 1
+_HALF = 1 << 63
+
+
+def monotonic_delta_ns(start: int, end: int) -> int | None:
+    delta = ((end & _MASK) - (start & _MASK)) & _MASK
+    return delta if delta < _HALF else None
+
+
+def remaining_budget_ns(anchor: int, budget: int, now: int) -> int:
+    elapsed = monotonic_delta_ns(anchor, now)
+    if elapsed is None or elapsed >= budget:
         return 0
-    return remaining
+    return budget - elapsed

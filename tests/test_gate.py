@@ -49,6 +49,9 @@ def _make_spec(spec_id, kinds, fail_mode, delivery_mode):
     s.event_match.event_kinds.extend(kinds)
     s.event_match.delivery_mode = delivery_mode
     s.fail_mode = fail_mode
+    s.evaluation_mode = filter_pb2.EvaluationMode.Value("EVALUATION_MODE_ENFORCE")
+    s.readiness = filter_pb2.Readiness.Value("READINESS_ACTIVE")
+    s.latency_budget_nanoseconds = 10000
     return s
 
 

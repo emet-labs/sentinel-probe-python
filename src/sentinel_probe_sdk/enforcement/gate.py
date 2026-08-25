@@ -29,13 +29,15 @@ from sentinel.model.v1 import filter_pb2 as _filter_pb2
 from sentinel.probe.v1 import decision_pb2 as _decision_pb2
 
 from sentinel_probe_sdk._internal.specmatch import selects
-from sentinel_probe_sdk.enforcement.budget import remaining_transport_budget_ns
+from sentinel_probe_sdk.enforcement.budget import monotonic_delta_ns, remaining_budget_ns
 
 # Fail mode constants (proto enum values, compared by int).
 _FAIL_MODE_UNSPECIFIED = _filter_pb2.FailMode.Value("FAIL_MODE_UNSPECIFIED")
 _FAIL_MODE_OPEN = _filter_pb2.FailMode.Value("FAIL_MODE_OPEN")
 _FAIL_MODE_CLOSED = _filter_pb2.FailMode.Value("FAIL_MODE_CLOSED")
 _DELIVERY_MODE_ASK_AND_BLOCK = _filter_pb2.DeliveryMode.Value("DELIVERY_MODE_ASK_AND_BLOCK")
+_EVALUATION_MODE_ENFORCE = _filter_pb2.EvaluationMode.Value("EVALUATION_MODE_ENFORCE")
+_READINESS_ACTIVE = _filter_pb2.Readiness.Value("READINESS_ACTIVE")
 _ACTION_UNSPECIFIED = _decision_pb2.DecisionAction.Value("DECISION_ACTION_UNSPECIFIED")
 _ACTION_PERMIT = _decision_pb2.DecisionAction.Value("DECISION_ACTION_PERMIT")
 _ACTION_DENY = _decision_pb2.DecisionAction.Value("DECISION_ACTION_DENY")
@@ -168,7 +170,7 @@ def gate(
     # 2. Enforcing set: selects the event AND asks-and-blocks.
     enforcing = []
     for spec in filter.specifications:
-        if selects(spec, event) and _is_ask_and_block(spec):
+        if selects(spec, event) and _is_enforceable(spec):
             enforcing.append(spec)
     if len(enforcing) == 0:
         return GateOutcome(
@@ -180,14 +182,22 @@ def gate(
     # 3. Aggregate fail mode: fail-closed wins.
     aggregate_fail_mode = _compute_aggregate_fail_mode(enforcing, deps)
 
+    budgets = [spec.latency_budget_nanoseconds if spec.HasField("latency_budget_nanoseconds") else 0 for spec in enforcing]
+    if any(budget == 0 for budget in budgets):
+        return _apply_fail_mode(aggregate_fail_mode, "budget-exhausted", filter_epoch, [])
+    if deps.now_monotonic_ns is None:
+        return _apply_fail_mode(aggregate_fail_mode, "clock-unavailable", filter_epoch, [])
+    anchor = deps.now_monotonic_ns()
+    effective = min(budgets)
+    if deadline_ns is not None:
+        caller = monotonic_delta_ns(anchor, deadline_ns)
+        effective = min(effective, caller if caller is not None else 0)
+
     # 4. Budget. Exhausted before the call means apply the fail mode without asking, so a
     #    Probe that is already out of time does not spend more of it.
-    remaining_budget: Optional[int] = None
-    if deadline_ns is not None:
-        remaining = remaining_transport_budget_ns(deadline_ns, deps.now_monotonic_ns())
-        if remaining == 0:
-            return _apply_fail_mode(aggregate_fail_mode, "budget-exhausted", filter_epoch, [])
-        remaining_budget = remaining
+    remaining_budget = remaining_budget_ns(anchor, effective, deps.now_monotonic_ns())
+    if remaining_budget == 0:
+        return _apply_fail_mode(aggregate_fail_mode, "budget-exhausted", filter_epoch, [])
 
     # 5. Build the request from the already-projected event.
     from sentinel.probe.v1 import decision_pb2
@@ -208,14 +218,15 @@ def gate(
         return _apply_fail_mode(aggregate_fail_mode, _describe_error(err), filter_epoch, [])
 
     # 7. Honour the answer.
-    return _handle_response(response, aggregate_fail_mode, filter_epoch, deadline_ns, deps)
+    return _handle_response(response, aggregate_fail_mode, filter_epoch, anchor, effective, deps)
 
 
 def _handle_response(
     response,
     aggregate_fail_mode: int,
     filter_epoch: Optional[int],
-    deadline_ns: Optional[int],
+    anchor_ns: int,
+    effective_budget: int,
     deps: Deps,
 ) -> GateOutcome:
     decisions = list(response.specifications)
@@ -236,15 +247,7 @@ def _handle_response(
             specifications=decisions,
         )
     if action == _ACTION_DEFER:
-        if deadline_ns is None:
-            # No latency budget was declared, so there is no timeout path: defer indefinitely.
-            return GateOutcome(
-                kind=GateOutcomeKind.DEFER,
-                reason="defer",
-                filter_epoch=filter_epoch,
-                specifications=decisions,
-            )
-        if remaining_transport_budget_ns(deadline_ns, deps.now_monotonic_ns()) > 0:
+        if remaining_budget_ns(anchor_ns, effective_budget, deps.now_monotonic_ns()) > 0:
             return GateOutcome(
                 kind=GateOutcomeKind.DEFER,
                 reason="defer",
@@ -299,12 +302,13 @@ def _compute_aggregate_fail_mode(enforcing: list, deps: Deps) -> int:
     return _FAIL_MODE_OPEN
 
 
-def _is_ask_and_block(spec) -> bool:
-    """Report whether ``spec``'s EventMatch declares ASK_AND_BLOCK delivery."""
+def _is_enforceable(spec) -> bool:
     match = spec.event_match
     if match is None:
         return False
-    return match.delivery_mode == _DELIVERY_MODE_ASK_AND_BLOCK
+    return (match.delivery_mode == _DELIVERY_MODE_ASK_AND_BLOCK and
+            spec.evaluation_mode == _EVALUATION_MODE_ENFORCE and
+            spec.readiness == _READINESS_ACTIVE)
 
 
 def _describe_error(err) -> str:
