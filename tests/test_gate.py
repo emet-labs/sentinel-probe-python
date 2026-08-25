@@ -5,13 +5,13 @@ from helpers import MockDecider, make_decision, make_response
 from sentinel.model.v1 import event_pb2, filter_pb2
 from sentinel.probe.v1 import decision_pb2
 
+from sentinel_probe_sdk.enforcement.budget import remaining_transport_budget_ns
 from sentinel_probe_sdk.enforcement.gate import (
     Deps,
     GateOutcomeKind,
     Options,
     gate,
 )
-from sentinel_probe_sdk.enforcement.budget import remaining_transport_budget_ns
 
 TEST_KIND = "transfer.initiated"
 TEST_EPOCH = 5
