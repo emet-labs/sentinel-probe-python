@@ -395,6 +395,61 @@ def test_budget_comes_from_the_injected_clock():
     assert request.remaining_transport_budget_nanoseconds == 5000
 
 
+def test_effective_budget_is_minimum_across_eligible_specifications():
+    # The behavior issue #113 is named for: with two-or-more eligible Specifications
+    # carrying different positive budgets, the effective/wire budget must be the
+    # smallest one.
+    mock = MockDecider(response=make_response(_ACTION_PERMIT))
+    spec_a = _make_spec("spec-a", [TEST_KIND], _FAIL_OPEN, _DELIVERY_ASK)
+    spec_a.latency_budget_nanoseconds = 50000
+    spec_b = _make_spec("spec-b", [TEST_KIND], _FAIL_OPEN, _DELIVERY_ASK)
+    spec_b.latency_budget_nanoseconds = 8000
+    spec_c = _make_spec("spec-c", [TEST_KIND], _FAIL_OPEN, _DELIVERY_ASK)
+    spec_c.latency_budget_nanoseconds = 20000
+
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, spec_a, spec_b, spec_c),
+        None,
+        _make_deps(mock, 0, None),
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.PERMIT
+    assert mock.last_request().remaining_transport_budget_nanoseconds == 8000
+
+
+def test_defer_gated_by_minimum_specification_budget_not_the_largest():
+    # The clock advances, between entry and the post-response check, past the
+    # smaller (5000ns) budget but not past the larger (20000ns) one. If the gate
+    # picked the max instead of the min, this would still read "budget remaining"
+    # and return DEFER instead of timing out.
+    mock = MockDecider(response=make_response(_ACTION_DEFER))
+    spec_a = _make_spec("spec-a", [TEST_KIND], _FAIL_OPEN, _DELIVERY_ASK)
+    spec_a.latency_budget_nanoseconds = 20000
+    spec_b = _make_spec("spec-b", [TEST_KIND], _FAIL_OPEN, _DELIVERY_ASK)
+    spec_b.latency_budget_nanoseconds = 5000
+
+    deps = _make_deps(mock, 0, None)
+    calls = [0]
+
+    def _now():
+        calls[0] += 1
+        if calls[0] <= 2:
+            return 0
+        return 5000
+
+    deps.now_monotonic_ns = _now
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, spec_a, spec_b),
+        None,
+        deps,
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+    assert outcome.reason == "defer-budget-exhausted"
+
+
 def test_without_caller_budget_uses_specification_budget():
     mock = MockDecider(response=make_response(_ACTION_PERMIT))
     outcome = gate(
@@ -408,7 +463,7 @@ def test_without_caller_budget_uses_specification_budget():
     assert mock.last_request().remaining_transport_budget_nanoseconds == 10000
 
 
-def test_without_budget_defers_indefinitely():
+def test_without_caller_deadline_defers_while_specification_budget_remains():
     mock = MockDecider(response=make_response(_ACTION_DEFER))
     outcome = gate(
         _make_event(TEST_KIND),
@@ -418,6 +473,35 @@ def test_without_budget_defers_indefinitely():
         TEST_OPTIONS,
     )
     assert outcome.kind == GateOutcomeKind.DEFER
+
+
+def test_without_caller_deadline_defer_times_out_once_specification_budget_is_exhausted():
+    # No caller deadline is required for a Specification's own latency budget to
+    # eventually time out a DEFER (acceptance criterion for #113). The mocked clock
+    # starts at 0 (so the pre-call budget check passes and the ask happens) and has
+    # advanced past the spec's 10000ns budget (_make_spec, above) by the time the
+    # post-response check runs.
+    mock = MockDecider(response=make_response(_ACTION_DEFER))
+    deps = _make_deps(mock, 0, None)
+    calls = [0]
+
+    def _now():
+        calls[0] += 1
+        if calls[0] <= 2:
+            return 0  # at entry: budget remains, so the ask happens
+        return 10000  # after the response: the Specification budget is gone
+
+    deps.now_monotonic_ns = _now
+    outcome = gate(
+        _make_event(TEST_KIND),
+        _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+        None,
+        deps,
+        TEST_OPTIONS,
+    )
+    assert outcome.kind == GateOutcomeKind.FAIL_OPEN_PERMIT
+    assert outcome.reason == "defer-budget-exhausted"
+    assert mock.call_count() == 1
 
 
 def test_without_budget_transport_error_fails_open():
