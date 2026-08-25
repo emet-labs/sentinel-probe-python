@@ -135,6 +135,9 @@ def test_enforcement_gate_vectors_execute_production_gate():
             for fixture_spec in fixture_filter["specifications"]:
                 spec = event_filter.specifications.add(
                     specification_id=fixture_spec["id"],
+                    evaluation_mode=filter_pb2.EvaluationMode.Value("EVALUATION_MODE_ENFORCE"),
+                    readiness=filter_pb2.Readiness.Value("READINESS_ACTIVE"),
+                    latency_budget_nanoseconds=int(fixture_spec["latency_budget_ns"]),
                     fail_mode=filter_pb2.FailMode.Value(
                         "FAIL_MODE_CLOSED"
                         if fixture_spec["fail_mode"] == "closed"
