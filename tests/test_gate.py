@@ -714,3 +714,43 @@ def test_missing_eligible_budget_exhausts_without_clock_or_decide():
 )
 def test_budget_normalizes_low_word_and_rejects_half_range(deadline, now, want):
     assert remaining_transport_budget_ns(deadline, now) == want
+
+
+def test_raising_clock_propagates():
+    """A monotonic clock that raises surfaces; only a *missing* one degrades.
+
+    Issue #123 asked whether a failing injected clock should degrade to the aggregate fail
+    mode with reason "clock-unavailable", or surface. The maintainer ruling on PR #127 is
+    that it surfaces: a clock that is wired up but cannot be read is a caller bug, and there
+    is no real-world scenario that makes it worth absorbing. Python has always propagated,
+    so this pins existing behaviour rather than changing it -- five of six SDKs had no
+    coverage here at all, which is how the ports drifted apart. TypeScript's outlier catch
+    is removed in the same change.
+
+    The read exercised is the third and last one, after the DEFER response, so the exception
+    has to travel back out through the response handler.
+    """
+    mock = MockDecider(response=make_response(_ACTION_DEFER))
+    deps = _make_deps(mock, 0, None)
+    clock_calls = 0
+
+    def clock():
+        nonlocal clock_calls
+        clock_calls += 1
+        if clock_calls == 3:
+            raise RuntimeError("clock hardware fault")
+        return 0
+
+    deps.now_monotonic_ns = clock
+
+    with pytest.raises(RuntimeError, match="clock hardware fault"):
+        gate(
+            _make_event(TEST_KIND),
+            _make_filter(TEST_EPOCH, _ask_and_block_spec()),
+            10000,
+            deps,
+            TEST_OPTIONS,
+        )
+
+    assert clock_calls == 3
+    assert mock.call_count() == 1
