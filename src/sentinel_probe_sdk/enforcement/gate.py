@@ -319,12 +319,15 @@ def _is_enforceable(spec) -> bool:
 def _describe_error(err) -> str:
     """Render a transport failure for the audit record.
 
-    Distinguishes a Connect error from a generic transport error so an operator can tell
-    "the endpoint said no" from "the transport failed". Every error class still routes
-    into the fail mode.
+    An unspecified decision action is an error and takes the fail mode, as does a
+    budget timeout. A Connect error is distinguished from a generic transport error.
+    Every error class still routes into the fail mode.
     """
     from sentinel_probe_sdk.client.transport import ConnectError
+    from sentinel_probe_sdk.otlp.errors import UnspecifiedDecisionAction
 
+    if isinstance(err, UnspecifiedDecisionAction):
+        return "unspecified-action"
     if isinstance(err, ConnectError):
         return f"connect-{err.code}: {err.message}"
     # Python has no built-in context.DeadlineExceeded / context.Canceled; classify by

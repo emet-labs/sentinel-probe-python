@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import List, Optional
 
+import pytest
 from sentinel.model.v1 import common_pb2
 
 from sentinel_probe_sdk.emission.span_to_event import (
@@ -18,6 +19,7 @@ from sentinel_probe_sdk.emission.span_to_event import (
     MalformedLinkSourceLink,
     MalformedLinkSourceParent,
     SpanConversion,
+    SpanRejected,
     SpanToEvent,
 )
 
@@ -325,59 +327,53 @@ def test_parent_and_link_produce_exactly_the_joinable_edges():
     assert len(malformed) == 0
 
 
-def test_missing_link_event_id_falls_back_to_span_id_and_reports():
+def test_missing_link_event_id_is_refused():
     malformed = []
-    event = SpanToEvent(
-        SpanConversion(
-            span=_snapshot(
-                name="x",
-                links=[
-                    LinkStub(
-                        span_context=_span_context(
-                            "0102030405060708090a0b0c0d0e0f10", "2122232425262728"
+    with pytest.raises(SpanRejected, match="sentinel.event.id"):
+        SpanToEvent(
+            SpanConversion(
+                span=_snapshot(
+                    name="x",
+                    links=[
+                        LinkStub(
+                            span_context=_span_context(
+                                "0102030405060708090a0b0c0d0e0f10", "2122232425262728"
+                            )
                         )
-                    )
-                ],
-            ),
-            on_malformed_link=lambda source, span_id: malformed.append((source, span_id)),
+                    ],
+                ),
+                on_malformed_link=lambda source, span_id: malformed.append((source, span_id)),
+            )
         )
-    )
-    assert list(event.causal_predecessor_ids) == ["2122232425262728"]
-    assert len(malformed) == 1
-    assert malformed[0] == (MalformedLinkSourceLink, "2122232425262728")
+    assert malformed == [(MalformedLinkSourceLink, "2122232425262728")]
 
 
-def test_missing_parent_event_id_falls_back_to_span_id_and_reports():
+def test_missing_parent_event_id_is_refused():
     malformed = []
-    event = SpanToEvent(
-        SpanConversion(
-            span=_snapshot(
-                name="x",
-                parent=_span_context("0102030405060708090a0b0c0d0e0f10", "1112131415161718"),
-            ),
-            on_malformed_link=lambda source, span_id: malformed.append((source, span_id)),
+    with pytest.raises(SpanRejected, match="sentinel.parent.event.id"):
+        SpanToEvent(
+            SpanConversion(
+                span=_snapshot(
+                    name="x",
+                    parent=_span_context("0102030405060708090a0b0c0d0e0f10", "1112131415161718"),
+                ),
+                on_malformed_link=lambda source, span_id: malformed.append((source, span_id)),
+            )
         )
-    )
-    assert list(event.causal_predecessor_ids) == ["1112131415161718"]
-    assert len(malformed) == 1
-    assert malformed[0] == (MalformedLinkSourceParent, "1112131415161718")
+    assert malformed == [(MalformedLinkSourceParent, "1112131415161718")]
 
 
-def test_mistyped_reserved_attribute_takes_the_fallback_path():
-    malformed = []
-    event = SpanToEvent(
-        SpanConversion(
-            span=_snapshot(
-                name="x",
-                parent=_span_context("0102030405060708090a0b0c0d0e0f10", "1112131415161718"),
-                attributes={AttributeParentEventID: 7},  # mistyped: int, not string
-            ),
-            on_malformed_link=lambda source, _: malformed.append(source),
+def test_mistyped_parent_event_id_is_refused():
+    with pytest.raises(SpanRejected, match="expected a string"):
+        SpanToEvent(
+            SpanConversion(
+                span=_snapshot(
+                    name="x",
+                    parent=_span_context("0102030405060708090a0b0c0d0e0f10", "1112131415161718"),
+                    attributes={AttributeParentEventID: 7},
+                ),
+            )
         )
-    )
-    assert list(event.causal_predecessor_ids) == ["1112131415161718"]
-    assert malformed == [MalformedLinkSourceParent]
-    assert len(event.attributes) == 0
 
 
 def test_no_parent_and_no_links_yields_no_predecessors():
@@ -396,19 +392,19 @@ def test_invalid_parent_is_not_an_edge():
     assert len(event.causal_predecessor_ids) == 0
 
 
-def test_nil_on_malformed_link_is_safe():
-    event = SpanToEvent(
-        SpanConversion(
-            span=_snapshot(
-                name="x",
-                links=[
-                    LinkStub(
-                        span_context=_span_context(
-                            "0102030405060708090a0b0c0d0e0f10", "2122232425262728"
+def test_nil_on_malformed_link_still_refuses_the_span_id():
+    with pytest.raises(SpanRejected, match="sentinel.event.id"):
+        SpanToEvent(
+            SpanConversion(
+                span=_snapshot(
+                    name="x",
+                    links=[
+                        LinkStub(
+                            span_context=_span_context(
+                                "0102030405060708090a0b0c0d0e0f10", "2122232425262728"
+                            )
                         )
-                    )
-                ],
-            ),
+                    ],
+                ),
+            )
         )
-    )
-    assert len(event.causal_predecessor_ids) == 1

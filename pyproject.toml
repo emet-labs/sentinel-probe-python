@@ -17,6 +17,10 @@ dependencies = [
     "httpx>=0.27",
     "opentelemetry-sdk>=1.28",
     "opentelemetry-api>=1.28",
+    # OTLP/HTTP protobuf messages. The Probe encodes ExportTraceServiceRequest and
+    # ExportLogsServiceRequest itself; it does not take a dependency on the stock
+    # exporter's batching clock.
+    "opentelemetry-proto>=1.27",
 ]
 
 [project.optional-dependencies]

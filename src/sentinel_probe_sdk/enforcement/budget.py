@@ -39,3 +39,18 @@ def remaining_budget_ns(anchor: int, budget: int, now: int) -> int:
     if elapsed is None or elapsed >= budget:
         return 0
     return budget - elapsed
+
+
+def wait_slice_ns(anchor: int, budget: int, now: int, ceiling_ns: int) -> int:
+    """How long a caller may block before it must read the budget again.
+
+    Pure: the clock is the ``now`` argument. An exhausted budget yields 0 so the
+    caller stops. The slice never exceeds ``ceiling_ns`` and never exceeds the
+    budget still remaining.
+    """
+    remaining = remaining_budget_ns(anchor, budget, now)
+    if remaining == 0 or ceiling_ns <= 0:
+        return 0
+    if remaining < ceiling_ns:
+        return remaining
+    return ceiling_ns

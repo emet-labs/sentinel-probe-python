@@ -43,16 +43,20 @@ class ProbeClient:
     Safe for concurrent use: all mutable state lives behind ``FilterStore``.
     """
 
-    def __init__(self, config: Config, decider):
+    def __init__(self, config: Config, decider, log_receiver=None):
         """Build a ProbeClient.
 
-        ``decider`` is a REQUIRED parameter with no default: a silently-defaulted transport
-        hides a misconfigured endpoint until the first enforcement call. Pass
-        ``SentinelClient(...)`` in production and a stub in tests.
+        ``decider`` is kept for callers that still hold a client object. The live
+        ``decide_func`` does not call it. Pass ``log_receiver`` to wait for
+        DecideResponse on the OTLP log receiver; an EventFilter from that receiver
+        is installed with ``set_filter``.
         """
         self._config = config
         self._decider = decider
+        self._log_receiver = log_receiver
         self._store = FilterStore(config.initial_filter)
+        if log_receiver is not None:
+            log_receiver.add_filter_listener(self.set_filter)
 
     def current_filter(self):
         """Return the EventFilter for this source, or ``None`` before the first refresh.
@@ -119,9 +123,30 @@ class ProbeClient:
         return self._config.source_handle
 
     def decide_func(self) -> Callable:
-        """Adapt this client's decider to the shape the enforcement gate's ``Decide``
-        dependency expects, so a host does not have to write the Connect envelope wrapping
-        by hand."""
-        from sentinel_probe_sdk.client.transport import decide_func
+        """Return the gate's decide callable.
 
-        return decide_func(self._decider)
+        The callable waits on the OTLP log receiver for a DecideResponse whose
+        ``request_id`` matches the request. It does not POST Decide. Without a
+        receiver the callable returns ``DecideNotDialed`` and makes no HTTP call.
+        The request's remaining transport budget is the wait; expiry is an error
+        and the gate applies its fail mode.
+        """
+        receiver = self._log_receiver
+
+        def _decide(request):
+            if receiver is None:
+                from sentinel_probe_sdk.otlp.errors import DecideNotDialed
+
+                return None, DecideNotDialed(
+                    "Decide is not dialed; the live path waits on the OTLP log receiver"
+                )
+            budget = None
+            if request.HasField("remaining_transport_budget_nanoseconds"):
+                budget = request.remaining_transport_budget_nanoseconds
+            try:
+                response = receiver.wait_for_decision(request.request_id, budget)
+            except Exception as exc:
+                return None, exc
+            return response, None
+
+        return _decide

@@ -2,17 +2,21 @@
 
 Go analog of sdk/go/emission/tracer.go.
 
-No exporter is configured, deliberately. ADR-0002 makes OTel an adapter rather than the
-substrate, so the host owns export: it attaches an OTLP span processor to the provider.
-The SDK never chooses where spans go.
+When ``endpoint`` and ``source_handle`` are set, the provider exports OTLP/HTTP
+protobuf to ``{endpoint}/v1/traces`` with ``x-sentinel-source-handle``. That is the
+Probe wire: the ADR-0002 limit on OTel talk-back is excepted for this client, so
+the SDK does choose where those spans go. Caller span processors are still
+attached, ahead of the exporter. An empty endpoint adds no exporter.
 
-The caller owns the returned provider's lifecycle and must call ``shutdown`` on it.
+``service.name`` is merged over the SDK default resource, so ``telemetry.sdk.*``
+survives. The caller owns the returned provider's lifecycle and must call
+``shutdown`` on it.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List
+from typing import Any, List, Optional
 
 
 @dataclass
@@ -28,11 +32,18 @@ class Options:
         provider_options: Appended to the TracerProvider construction, letting a host
             attach span processors, samplers, or its own resource. The list is cloned before
             use, so the caller's backing list is never written to.
+        endpoint: Sentinel base URL. Empty means this client does not export.
+        source_handle: Value of ``x-sentinel-source-handle``. Required when ``endpoint``
+            is set.
+        http_client: Optional ``httpx.Client``. The caller keeps ownership of it.
     """
 
     tracer_name: str = ""
     service_name: str = ""
     provider_options: List[Any] = field(default_factory=list)
+    endpoint: str = ""
+    source_handle: str = ""
+    http_client: Any = None
 
 
 @dataclass
@@ -42,6 +53,65 @@ class ProbeTracer:
 
     tracer: Any = None
     provider: Any = None
+    otlp: Any = None
+
+    def emit(
+        self,
+        name: str,
+        *,
+        event_id: str,
+        sequence_epoch: int,
+        sequence_number: int,
+        schema_version: str,
+        acknowledged_filter_epoch: int,
+        start_time_unix_nano: int,
+        end_time_unix_nano: Optional[int] = None,
+        attributes: Optional[dict] = None,
+        parent_event_id: Optional[str] = None,
+        claimed_sensitivity: str = "SENSITIVITY_INTERNAL",
+        claimed_capabilities: Optional[List[str]] = None,
+        links: Optional[List[str]] = None,
+    ):
+        """Start and end one producer span, then export it if an endpoint is set.
+
+        ``start_time_unix_nano`` is the occurrence time. This method does not read
+        a clock. A missing causal id on a link refuses the span before it is posted.
+        """
+        from opentelemetry.trace import Link
+
+        from sentinel_probe_sdk.emission.span_to_event import (
+            AttributeEventID,
+            contract_attributes,
+        )
+
+        stamped = contract_attributes(
+            event_id=event_id,
+            sequence_epoch=sequence_epoch,
+            sequence_number=sequence_number,
+            schema_version=schema_version,
+            acknowledged_filter_epoch=acknowledged_filter_epoch,
+            claimed_sensitivity=claimed_sensitivity,
+            claimed_capabilities=claimed_capabilities,
+            parent_event_id=parent_event_id,
+            domain=attributes,
+        )
+        otel_links = []
+        for link_id in links or []:
+            otel_links.append(
+                Link(
+                    context=_span_context_for(link_id),
+                    attributes={AttributeEventID: link_id},
+                )
+            )
+        span = self.tracer.start_span(
+            name,
+            attributes=stamped,
+            links=otel_links,
+            start_time=start_time_unix_nano,
+        )
+        end = start_time_unix_nano + 1 if end_time_unix_nano is None else end_time_unix_nano
+        span.end(end_time=end)
+        return span
 
     def to_event(self, conversion):
         """Convert an ended span into a ProducerEvent.
@@ -57,8 +127,9 @@ class ProbeTracer:
 def new_probe_tracer(options: Options) -> ProbeTracer:
     """Build a TracerProvider and a tracer for a Probe.
 
-    No exporter is configured, deliberately. The caller owns the returned provider's
-    lifecycle and must call ``shutdown`` on it.
+    An empty ``endpoint`` configures no exporter. A set endpoint exports OTLP/HTTP
+    protobuf because that is the Probe wire. The caller owns the provider and must
+    call ``shutdown`` on it.
     """
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
@@ -89,12 +160,37 @@ def new_probe_tracer(options: Options) -> ProbeTracer:
         # matching sdk/go/emission/tracer.go where WithResource is appended last.
         kwargs["resource"] = _merge_service_name(options.service_name)
 
-    # One provider. No exporter is added; the host attaches export as a span processor.
+    otlp = None
+    if options.endpoint:
+        if not options.source_handle:
+            raise ValueError("source_handle is required when endpoint is set")
+        from sentinel_probe_sdk.otlp.export import OtlpClient, OtlpSpanProcessor
+
+        otlp = OtlpClient(options.endpoint, options.source_handle, options.http_client)
+        processors.append(OtlpSpanProcessor(otlp))
+
     provider = TracerProvider(**kwargs)
     for processor in processors:
         provider.add_span_processor(processor)
     tracer = provider.get_tracer(options.tracer_name)
-    return ProbeTracer(tracer=tracer, provider=provider)
+    return ProbeTracer(tracer=tracer, provider=provider, otlp=otlp)
+
+
+def _span_context_for(event_id: str):
+    """Build a non-zero link context. The event id lives in the link attribute."""
+    import hashlib
+
+    from opentelemetry.trace import SpanContext, TraceFlags
+
+    digest = hashlib.sha256(event_id.encode("utf-8")).digest()
+    trace_id = int.from_bytes(digest[:16], "big") or 1
+    span_id = int.from_bytes(digest[16:24], "big") or 1
+    return SpanContext(
+        trace_id=trace_id,
+        span_id=span_id,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
 
 
 def _merge_service_name(service_name: str):

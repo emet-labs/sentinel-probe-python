@@ -1,19 +1,11 @@
-"""Transport — Connect-over-httpx client for Sentinel's decision endpoint.
+"""Historical Connect adapter for ``SentinelDecisionService.Decide``.
 
-Go analog of sdk/go/client/transport.go.
+This module is not the live Probe wire. OpenTelemetry is that wire: traces and
+completeness are exported as OTLP/HTTP protobuf, and DecideResponse arrives on the
+log receiver. ``ProbeClient.decide_func`` does not call ``SentinelClient.decide``.
 
-Connect is the right transport for the same reasons as the Go and TypeScript references:
-it is built directly on HTTP/1.1 (stdlib-equivalent), which is exactly the "stdlib host
-language" issue #33 names.
-
-connectrpc (the real Connect library for Python, 0.11.1 on PyPI) requires Python >=3.10,
-incompatible with this SDK's 3.9 floor. A hand-written httpx transport is the pragmatic
-choice: it issues a POST with ``Content-Type: application/proto`` and
-``Connect-Protocol-Version: 1``, encodes the request as raw protobuf bytes, and decodes
-the response the same way. Connect error envelopes are always JSON, parsed with the stdlib
-``json`` module.
-
-Revisit when the Python floor moves to 3.10+ and connectrpc becomes available.
+The client remains so the existing loopback tests can still exercise the protobuf
+codec. Nothing in the live path imports ``decide_func``.
 """
 
 from __future__ import annotations
@@ -115,11 +107,10 @@ class SentinelClient:
 def decide_func(
     client: SentinelClient,
 ) -> Callable[..., tuple, None]:
-    """Adapt a ``SentinelClient`` to the enforcement gate's ``Decide`` dependency shape.
+    """Adapt a ``SentinelClient`` to ``(request) -> (response, error)``.
 
-    The enforcement package takes a plain callable ``(request) -> (response, error)``
-    rather than the client object, so it stays testable without a transport. This is the
-    adapter between the two, mirroring the Go SDK's ``DecideFunc``.
+    Not the live path. The live gate waits on the OTLP log receiver. This adapter
+    exists for the Connect loopback tests.
     """
 
     def _decide(request):

@@ -28,14 +28,23 @@ from sentinel_probe_sdk.config.source_tier import (
 )
 from sentinel_probe_sdk.emission.otel_bridge import Options, ProbeTracer, new_probe_tracer
 from sentinel_probe_sdk.emission.span_to_event import (
+    AttributeAcknowledgedFilterEpoch,
+    AttributeClaimedCapabilities,
+    AttributeClaimedSensitivity,
     AttributeEventID,
     AttributeParentEventID,
+    AttributeSchemaVersion,
+    AttributeSequenceEpoch,
+    AttributeSequenceNumber,
     BuildOccurrenceTime,
     MalformedLinkSourceLink,
     MalformedLinkSourceParent,
     SpanConversion,
+    SpanRejected,
     SpanToEvent,
     build_occurrence_time,
+    contract_attributes,
+    event_from_ended_span,
 )
 from sentinel_probe_sdk.enforcement.budget import remaining_transport_budget_ns
 from sentinel_probe_sdk.enforcement.gate import (
@@ -55,10 +64,18 @@ from sentinel_probe_sdk.int128 import (
     time_to_nanoseconds,
     to_big_int,
 )
+from sentinel_probe_sdk.otlp.export import OtlpClient, producer_completeness_signal
+from sentinel_probe_sdk.otlp.receiver import LogReceiver
 
 __all__ = [
+    "AttributeAcknowledgedFilterEpoch",
+    "AttributeClaimedCapabilities",
+    "AttributeClaimedSensitivity",
     "AttributeEventID",
     "AttributeParentEventID",
+    "AttributeSchemaVersion",
+    "AttributeSequenceEpoch",
+    "AttributeSequenceNumber",
     "BuildOccurrenceTime",
     "Config",
     "Deps",
@@ -66,12 +83,15 @@ __all__ = [
     "GateOptions",
     "GateOutcome",
     "GateOutcomeKind",
+    "LogReceiver",
     "MalformedLinkSourceLink",
     "MalformedLinkSourceParent",
     "Options",
+    "OtlpClient",
     "ProbeClient",
     "ProbeTracer",
     "SentinelClient",
+    "SpanRejected",
     "SourceEntry",
     "SourceTierConfig",
     "SpanConversion",
@@ -81,6 +101,8 @@ __all__ = [
     "TransportOptions",
     "apply_filter",
     "build_occurrence_time",
+    "contract_attributes",
+    "event_from_ended_span",
     "from_big_int",
     "from_int64",
     "gate",
@@ -89,6 +111,7 @@ __all__ = [
     "load_source_tier_config",
     "new_probe_tracer",
     "parse_source_tier_config",
+    "producer_completeness_signal",
     "remaining_transport_budget_ns",
     "tier_for_handle",
     "time_to_nanoseconds",

@@ -2,26 +2,60 @@
 
 Go analog of sdk/go/emission/spantoevent.go.
 
-The event's kind is the span name, its occurrence time is the span's start time, its
-attributes are the span's attributes minus the two reserved keys, and its causal
-predecessors come from the parent and link attributes described in the package doc.
+The event's kind is the span name and its occurrence time is the span's start time.
+Domain attributes are the span attributes other than the ``sentinel.*`` contract keys.
+Causal predecessors come only from ``sentinel.parent.event.id`` and from
+``sentinel.event.id`` on each link. A missing id is refused. A span id is not a
+substitute: missing evidence is not a predecessor.
+
+An OTel ``ReadableSpan`` records ``start_time`` as integer nanoseconds. A ``datetime``
+is still accepted for the existing stubs and is converted with ``time_to_nanoseconds``.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 
 from sentinel_probe_sdk.int128 import from_big_int, time_to_nanoseconds
 
-# Reserved attribute keys. They carry causal-edge metadata and are never emitted as
-# ProducerEvent attributes. Same string constants as the Go reference.
+# Reserved attribute keys. They carry the #398 span contract and are never emitted as
+# ProducerEvent domain attributes.
 AttributeEventID = "sentinel.event.id"
 AttributeParentEventID = "sentinel.parent.event.id"
+AttributeSequenceEpoch = "sentinel.sequence.epoch"
+AttributeSequenceNumber = "sentinel.sequence.number"
+AttributeSchemaVersion = "sentinel.schema.version"
+AttributeAcknowledgedFilterEpoch = "sentinel.acknowledged_filter_epoch"
+AttributeClaimedSensitivity = "sentinel.claimed_sensitivity"
+AttributeClaimedCapabilities = "sentinel.claimed_capabilities"
 
-# Malformed-link sources reported through SpanConversion.on_malformed_link.
+_CONTRACT_KEYS = frozenset(
+    {
+        AttributeEventID,
+        AttributeParentEventID,
+        AttributeSequenceEpoch,
+        AttributeSequenceNumber,
+        AttributeSchemaVersion,
+        AttributeAcknowledgedFilterEpoch,
+        AttributeClaimedSensitivity,
+        AttributeClaimedCapabilities,
+    }
+)
+
+# Malformed-link sources reported through SpanConversion.on_malformed_link before the
+# conversion is refused.
 MalformedLinkSourceParent = "parent"
 MalformedLinkSourceLink = "link"
+
+
+class SpanRejected(Exception):
+    """The span cannot become a ProducerEvent.
+
+    Missing causal ids, unknown ``sentinel.*`` keys, and non-finite doubles raise this.
+    The span id is not written into ``causal_predecessor_ids``.
+    """
 
 
 @dataclass
@@ -64,27 +98,139 @@ class SpanConversion:
 
 
 def span_to_event(conversion: SpanConversion):
-    """Convert an ended OTel span into a ProducerEvent."""
+    """Convert an ended OTel span into a ProducerEvent.
+
+    Contract attributes on the span win when ``SpanConversion`` still holds its default.
+    A conversion value that disagrees with the span is refused. Causal ids that are
+    missing are refused rather than replaced with a span id.
+    """
     from sentinel.model.v1 import event_pb2
 
     span = conversion.span
+    _reject_span_events(span)
+    attrs = _span_attributes(span)
 
     event = event_pb2.ProducerEvent()
-    event.id = conversion.event_id
+    event.id = _agree_default(
+        _optional_string(attrs, AttributeEventID), conversion.event_id, "", "event id"
+    )
+    sequence_epoch = _optional_int(attrs, AttributeSequenceEpoch)
+    sequence_number = _optional_int(attrs, AttributeSequenceNumber)
+    if (sequence_epoch is None) != (sequence_number is None):
+        raise SpanRejected("sequence epoch and number are both required")
     if conversion.sequence is not None:
+        if sequence_epoch is not None and sequence_epoch != conversion.sequence.epoch:
+            raise SpanRejected("sequence epoch disagrees with the span attribute")
+        if sequence_number is not None and sequence_number != conversion.sequence.sequence:
+            raise SpanRejected("sequence number disagrees with the span attribute")
         event.sequence.CopyFrom(conversion.sequence)
-    event.schema_version = conversion.schema_version
-    if conversion.acknowledged_epoch is not None:
-        event.acknowledged_filter_epoch = conversion.acknowledged_epoch
+    elif sequence_epoch is not None and sequence_number is not None:
+        event.sequence.epoch = sequence_epoch
+        event.sequence.sequence = sequence_number
+    event.schema_version = _agree_default(
+        _optional_string(attrs, AttributeSchemaVersion),
+        conversion.schema_version,
+        "",
+        "schema version",
+    )
+    filter_epoch = _agree_optional(
+        _optional_int(attrs, AttributeAcknowledgedFilterEpoch),
+        conversion.acknowledged_epoch,
+        "acknowledged filter epoch",
+    )
+    if filter_epoch is not None:
+        event.acknowledged_filter_epoch = filter_epoch
     event.kind = _span_name(span)
     event.occurrence_time.CopyFrom(build_occurrence_time(span))
     _map_attributes(span, event)
-    event.claimed_capabilities.extend(conversion.claimed_capabilities)
-    event.claimed_sensitivity = conversion.claimed_sensitivity
+    event.claimed_capabilities.extend(_agree_capabilities(attrs, conversion.claimed_capabilities))
+    event.claimed_sensitivity = _agree_sensitivity(attrs, conversion.claimed_sensitivity)
     event.causal_predecessor_ids.extend(
         _collect_causal_predecessors(span, conversion.on_malformed_link)
     )
     return event
+
+
+def event_from_ended_span(span):
+    """Read a ProducerEvent from an ended span's #398 attributes.
+
+    Every required contract field must already be on the span. This is the mapping
+    the OTLP exporter refuses to send when it fails, and it agrees with
+    ``span_to_event`` when that conversion carries the same values.
+    """
+    from sentinel.model.v1 import event_pb2
+
+    _reject_not_ended(span)
+    _reject_span_events(span)
+    attrs = _span_attributes(span)
+    event_id = _optional_string(attrs, AttributeEventID)
+    if not event_id:
+        raise SpanRejected("missing sentinel.event.id")
+    sequence_epoch = _optional_int(attrs, AttributeSequenceEpoch)
+    sequence_number = _optional_int(attrs, AttributeSequenceNumber)
+    if sequence_epoch is None or sequence_number is None:
+        raise SpanRejected("missing sentinel.sequence.epoch or sentinel.sequence.number")
+    schema_version = _optional_string(attrs, AttributeSchemaVersion)
+    if not schema_version:
+        raise SpanRejected("missing sentinel.schema.version")
+    filter_epoch = _optional_int(attrs, AttributeAcknowledgedFilterEpoch)
+    if filter_epoch is None:
+        raise SpanRejected("missing sentinel.acknowledged_filter_epoch")
+    sensitivity_name = _optional_string(attrs, AttributeClaimedSensitivity)
+    if sensitivity_name is None:
+        raise SpanRejected("missing sentinel.claimed_sensitivity")
+
+    event = event_pb2.ProducerEvent()
+    event.id = event_id
+    event.sequence.epoch = sequence_epoch
+    event.sequence.sequence = sequence_number
+    event.schema_version = schema_version
+    event.acknowledged_filter_epoch = filter_epoch
+    event.kind = _span_name(span)
+    event.occurrence_time.CopyFrom(build_occurrence_time(span))
+    _map_attributes(span, event)
+    capabilities = _capabilities_from_span(attrs)
+    event.claimed_capabilities.extend([] if capabilities is None else capabilities)
+    event.claimed_sensitivity = _sensitivity_value(sensitivity_name)
+    event.causal_predecessor_ids.extend(_collect_causal_predecessors(span, None))
+    return event
+
+
+def contract_attributes(
+    *,
+    event_id: str,
+    sequence_epoch: int,
+    sequence_number: int,
+    schema_version: str,
+    acknowledged_filter_epoch: int,
+    claimed_sensitivity: str,
+    claimed_capabilities: Optional[List[str]] = None,
+    parent_event_id: Optional[str] = None,
+    domain: Optional[dict] = None,
+) -> dict:
+    """Return the span attributes an ended producer span must carry.
+
+    ``domain`` keys are copied after the contract keys. A ``sentinel.*`` domain key
+    is refused here so it cannot be exported as a second contract field.
+    """
+    attributes = {
+        AttributeEventID: event_id,
+        AttributeSequenceEpoch: sequence_epoch,
+        AttributeSequenceNumber: sequence_number,
+        AttributeSchemaVersion: schema_version,
+        AttributeAcknowledgedFilterEpoch: acknowledged_filter_epoch,
+        AttributeClaimedSensitivity: claimed_sensitivity,
+    }
+    if claimed_capabilities:
+        attributes[AttributeClaimedCapabilities] = list(claimed_capabilities)
+    if parent_event_id is not None:
+        attributes[AttributeParentEventID] = parent_event_id
+    if domain:
+        for key, value in domain.items():
+            if str(key).startswith("sentinel."):
+                raise SpanRejected(f"unknown sentinel attribute {key}")
+            attributes[key] = value
+    return attributes
 
 
 # Alias matching the Go reference's PascalCase function name (SpanToEvent), so the public
@@ -104,7 +250,7 @@ def build_occurrence_time(span):
 
     occurrence = common_pb2.OccurrenceTime()
     occurrence.clock_domain_id = "unix"
-    occurrence.nanoseconds.CopyFrom(from_big_int(time_to_nanoseconds(_span_start_time(span))))
+    occurrence.nanoseconds.CopyFrom(from_big_int(_start_nanoseconds(span)))
     occurrence.uncertainty_nanoseconds = 0
     return occurrence
 
@@ -138,22 +284,25 @@ def _span_attributes(span) -> list:
 
 
 def _map_attributes(span, event) -> None:
-    """Map span attributes onto the event, skipping reserved keys and empty values."""
+    """Map span attributes onto the event, skipping contract keys and empty values."""
 
     for key, value in _span_attributes(span):
         key_str = str(key)
-        if key_str == AttributeEventID or key_str == AttributeParentEventID:
-            continue  # reserved: causal-edge metadata, not a domain attribute
-        mapped = _map_value(value)
+        if key_str in _CONTRACT_KEYS:
+            continue
+        if key_str.startswith("sentinel."):
+            raise SpanRejected(f"unknown sentinel attribute {key_str}")
+        mapped = _map_value(value, key_str)
         if mapped is None:
             continue  # skip empties, as the reference skips null/undefined
         event.attributes.add(key=key_str, value=mapped)
 
 
-def _map_value(value) -> Optional[Any]:
+def _map_value(value, key: str = "value") -> Optional[Any]:
     """Map one Python/OTel attribute value onto the AttributeValue oneof.
 
     Returns ``None`` for None (EMPTY), mirroring the reference skipping null and undefined.
+    A non-finite double is refused. A nested ``sentinel.*`` key is refused.
     """
     from sentinel.model.v1 import event_pb2
 
@@ -164,6 +313,8 @@ def _map_value(value) -> Optional[Any]:
     if isinstance(value, int):
         return event_pb2.AttributeValue(integer_value=value)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise SpanRejected(f"non-finite double {key}")
         # D14: type-directed, so float 3.0 stays a double. TypeScript is value-directed
         # and would emit integer_value here.
         return event_pb2.AttributeValue(double_value=value)
@@ -174,23 +325,24 @@ def _map_value(value) -> Optional[Any]:
     if isinstance(value, (list, tuple)):
         values = []
         for item in value:
-            mapped = _map_value(item)
+            mapped = _map_value(item, key)
             if mapped is None:
                 continue  # skip empties, as the reference skips null members
             values.append(mapped)
         arr = event_pb2.AttributeArray(values=values)
         return event_pb2.AttributeValue(array_value=arr)
     if isinstance(value, dict):
-        from sentinel.model.v1 import event_pb2 as _ev
-
         entries = []
-        for k, v in value.items():
-            mapped = _map_value(v)
+        for item_key, item_value in value.items():
+            nested = str(item_key)
+            if nested.startswith("sentinel."):
+                raise SpanRejected(f"unknown sentinel attribute {nested}")
+            mapped = _map_value(item_value, nested)
             if mapped is None:
                 continue
-            entries.append(_ev.AttributeEntry(key=str(k), value=mapped))
-        attr_map = _ev.AttributeMap(entries=entries)
-        return _ev.AttributeValue(map_value=attr_map)
+            entries.append(event_pb2.AttributeEntry(key=nested, value=mapped))
+        attr_map = event_pb2.AttributeMap(entries=entries)
+        return event_pb2.AttributeValue(map_value=attr_map)
     # An unrecognised type is skipped rather than guessed at, because inventing a mapping
     # would put data in the wrong oneof arm.
     return None
@@ -199,50 +351,74 @@ def _map_value(value) -> Optional[Any]:
 def _collect_causal_predecessors(
     span, on_malformed_link: Optional[Callable[[str, str], None]]
 ) -> List[str]:
-    """Read the parent edge and every link edge, in that order."""
+    """Read the parent edge and every link edge, in that order.
+
+    A parent span id or a link span id without the sentinel event id is refused.
+    """
     predecessors: List[str] = []
     attrs = _span_attributes(span)
 
-    # Parent: the child span carries the parent's event ID under the reserved key.
-    parent_event_id, ok = _string_attribute(attrs, AttributeParentEventID)
-    if ok:
+    parent_event_id = _optional_string(attrs, AttributeParentEventID)
+    if parent_event_id:
         predecessors.append(parent_event_id)
+    elif parent_event_id == "":
+        raise SpanRejected("missing sentinel.parent.event.id")
     else:
         parent = _span_parent(span)
         if _is_valid_span_context(parent):
             span_id = _span_id_hex(parent)
-            predecessors.append(span_id)
             if on_malformed_link is not None:
                 on_malformed_link(MalformedLinkSourceParent, span_id)
+            raise SpanRejected("missing sentinel.parent.event.id")
 
-    # Links: each link carries its target's event ID in that link's OWN attributes.
-    for link in _span_links(span):
+    for index, link in enumerate(_span_links(span)):
+        if _dropped(link) != 0:
+            raise SpanRejected("dropped link attributes")
         link_attrs = _link_attributes(link)
-        link_event_id, link_ok = _string_attribute(link_attrs, AttributeEventID)
-        if link_ok:
-            predecessors.append(link_event_id)
-            continue
-        span_id = _span_id_hex(_link_span_context(link))
-        predecessors.append(span_id)
-        if on_malformed_link is not None:
-            on_malformed_link(MalformedLinkSourceLink, span_id)
+        for key, value in link_attrs:
+            key_str = str(key)
+            if key_str == AttributeEventID:
+                continue
+            if key_str.startswith("sentinel."):
+                raise SpanRejected(f"unknown sentinel attribute {key_str}")
+            _map_value(value, key_str)
+        link_event_id = _optional_string(link_attrs, AttributeEventID)
+        if not link_event_id:
+            span_id = _span_id_hex(_link_span_context(link))
+            if on_malformed_link is not None:
+                on_malformed_link(MalformedLinkSourceLink, span_id)
+            raise SpanRejected(f"link {index} is missing sentinel.event.id")
+        predecessors.append(link_event_id)
 
     return predecessors
 
 
-def _string_attribute(attrs, key: str) -> tuple:
-    """Return the value of ``key`` when present AND holds a string.
+def _optional_string(attrs, key: str) -> Optional[str]:
+    """Return the string at ``key``, ``None`` when the key is absent.
 
-    A non-string value under a reserved key is treated as absent, matching the reference's
-    ``typeof x === "string"`` guard.
+    A non-string value under a contract key is refused. The previous fallback treated
+    that as a missing id and substituted a span id.
     """
-    for k, v in attrs:
-        if str(k) != key:
+    for item_key, value in attrs:
+        if str(item_key) != key:
             continue
-        if not isinstance(v, str):
-            return "", False
-        return v, True
-    return "", False
+        if not isinstance(value, str):
+            raise SpanRejected(f"{key} expected a string")
+        return value
+    return None
+
+
+def _optional_int(attrs, key: str) -> Optional[int]:
+    """Return a non-negative integer at ``key``, or ``None`` when the key is absent."""
+    for item_key, value in attrs:
+        if str(item_key) != key:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SpanRejected(f"{key} expected an integer")
+        if value < 0:
+            raise SpanRejected(f"{key} integer must be zero or positive")
+        return value
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +441,9 @@ def _is_valid_span_context(ctx) -> bool:
     if ctx is None:
         return False
     is_valid = getattr(ctx, "is_valid", None)
-    if is_valid is not None:
+    if callable(is_valid):
+        return bool(is_valid())
+    if isinstance(is_valid, bool):
         return is_valid
     # Fallback for stubs without is_valid
     span_id = getattr(ctx, "span_id", None)
@@ -280,12 +458,16 @@ def _is_valid_span_context(ctx) -> bool:
 
 def _span_id_hex(ctx) -> str:
     """Return the hex SpanID from a SpanContext."""
+    if ctx is None:
+        return ""
     span_id = getattr(ctx, "span_id", None)
     if span_id is None:
         return ""
     if isinstance(span_id, str):
         return span_id
-    # OTel uses bytes(8) for span_id; format as 16-char hex
+    # The SDK's SpanContext stores the id as an int. Stubs in tests use bytes.
+    if isinstance(span_id, int):
+        return f"{span_id:016x}"
     if isinstance(span_id, (bytes, bytearray)):
         return span_id.hex()
     return str(span_id)
@@ -300,8 +482,148 @@ def _span_links(span) -> list:
 
 
 def _link_span_context(link):
-    """Return a link's SpanContext."""
-    return getattr(link, "span_context", None) or getattr(link, "span_context", None)
+    """Return a link's SpanContext.
+
+    Stubs use ``span_context``. The OpenTelemetry SDK's ``Link`` uses ``context``.
+    """
+    return getattr(link, "span_context", None) or getattr(link, "context", None)
+
+
+def _start_nanoseconds(span) -> int:
+    """Return the span start as integer nanoseconds.
+
+    An ``int`` is already the SDK's nanosecond reading. A ``datetime`` is converted.
+    Multiplying an integer nanosecond reading by 10**9 would move the occurrence.
+    """
+    start = _span_start_time(span)
+    if isinstance(start, int):
+        return start
+    return time_to_nanoseconds(start)
+
+
+def _agree_default(span_value, conversion_value, default, name: str):
+    if span_value is None:
+        return conversion_value
+    if conversion_value == default or conversion_value == span_value:
+        return span_value
+    raise SpanRejected(f"{name} disagrees with the span attribute")
+
+
+def _agree_optional(span_value, conversion_value, name: str):
+    if span_value is None:
+        return conversion_value
+    if conversion_value is None or conversion_value == span_value:
+        return span_value
+    raise SpanRejected(f"{name} disagrees with the span attribute")
+
+
+def _agree_sensitivity(attrs, conversion_value: int) -> int:
+    name = _optional_string(attrs, AttributeClaimedSensitivity)
+    if name is None:
+        return conversion_value
+    parsed = _sensitivity_value(name)
+    if conversion_value not in (0, parsed):
+        raise SpanRejected("claimed sensitivity disagrees with the span attribute")
+    return parsed
+
+
+def _agree_capabilities(attrs, conversion_value: List[int]) -> List[int]:
+    parsed = _capabilities_from_span(attrs)
+    if parsed is None:
+        return list(conversion_value)
+    if conversion_value and list(conversion_value) != parsed:
+        raise SpanRejected("claimed capabilities disagree with the span attribute")
+    return parsed
+
+
+def _sensitivity_value(name: str) -> int:
+    from sentinel.model.v1 import common_pb2
+
+    if name == "SENSITIVITY_UNSPECIFIED":
+        raise SpanRejected("sentinel.claimed_sensitivity is unspecified")
+    try:
+        value = common_pb2.Sensitivity.Value(name)
+    except ValueError:
+        raise SpanRejected("sentinel.claimed_sensitivity is not a proto enum name") from None
+    if value == 0:
+        raise SpanRejected("sentinel.claimed_sensitivity is unspecified")
+    return value
+
+
+def _capability_value(name: str) -> int:
+    from sentinel.model.v1 import common_pb2
+
+    if name == "SOURCE_CAPABILITY_UNSPECIFIED":
+        raise SpanRejected("sentinel.claimed_capabilities contains an unspecified name")
+    try:
+        value = common_pb2.SourceCapability.Value(name)
+    except ValueError:
+        raise SpanRejected(
+            "sentinel.claimed_capabilities is not a string array of proto enum names"
+        ) from None
+    if value == 0:
+        raise SpanRejected("sentinel.claimed_capabilities contains an unspecified name")
+    return value
+
+
+def _capabilities_from_span(attrs) -> Optional[List[int]]:
+    present = False
+    raw = None
+    for key, value in attrs:
+        if str(key) != AttributeClaimedCapabilities:
+            continue
+        present = True
+        raw = value
+        break
+    if not present:
+        return None
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise SpanRejected("sentinel.claimed_capabilities expected a string array")
+    values = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise SpanRejected("sentinel.claimed_capabilities expected a string array")
+        values.append(_capability_value(item))
+    return values
+
+
+def _reject_not_ended(span) -> None:
+    end = getattr(span, "end_time", None)
+    if not isinstance(end, int) or end <= 0:
+        raise SpanRejected("span has no end time")
+    start = _start_nanoseconds(span)
+    if end < start:
+        raise SpanRejected("span ends before it starts")
+    if _dropped(span) != 0:
+        raise SpanRejected("dropped span evidence")
+
+
+def _dropped(value) -> int:
+    total = 0
+    for name in (
+        "dropped_attributes",
+        "dropped_attributes_count",
+        "dropped_links",
+        "dropped_links_count",
+        "dropped_events",
+        "dropped_events_count",
+    ):
+        total += int(getattr(value, name, 0) or 0)
+    return total
+
+
+def _reject_span_events(span) -> None:
+    events = getattr(span, "events", None)
+    if not events:
+        return
+    for event in events:
+        if _dropped(event) != 0:
+            raise SpanRejected("dropped span-event attributes")
+        for key, value in _span_attributes(event):
+            key_str = str(key)
+            if key_str.startswith("sentinel."):
+                raise SpanRejected(f"unknown sentinel attribute {key_str}")
+            _map_value(value, key_str)
 
 
 def _link_attributes(link) -> list:
