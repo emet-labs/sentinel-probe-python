@@ -8,8 +8,10 @@ and ``x-sentinel-source-handle``. The Decide RPC is not called.
 from __future__ import annotations
 
 import collections
+import email.utils
 import logging
 import queue
+import random
 import threading
 import time
 from dataclasses import dataclass
@@ -107,8 +109,58 @@ class OtlpClient:
             },
         )
         if response.status_code != 200:
-            raise ExportError(response.status_code, response.content)
+            raise ExportError(
+                response.status_code,
+                response.content,
+                _retry_after_seconds(response.status_code, response.headers.get("Retry-After")),
+            )
         return response.content
+
+
+#: HTTP statuses the Probe SDK retry policy retries (``sdk/README.md``); every other
+#: status is final. A transport error is retried too.
+RETRYABLE_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+def is_retryable(error: BaseException) -> bool:
+    """Whether the retry policy retries ``error``: a transport error or a retryable status."""
+    if isinstance(error, httpx.TransportError):
+        return True
+    return isinstance(error, ExportError) and error.status in RETRYABLE_STATUSES
+
+
+def _retry_after_seconds(status: int, header: Optional[str]) -> Optional[float]:
+    """``Retry-After`` (delta-seconds or an HTTP-date) in seconds; honored on 429 and 503 only."""
+    if header is None or status not in (429, 503):
+        return None
+    text = header.strip()
+    if text.isascii() and text.isdigit():
+        return float(text)
+    try:
+        at = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if at.tzinfo is None:
+        return None
+    return max(0.0, at.timestamp() - time.time())
+
+
+def retry_delay_seconds(
+    attempt: int,
+    base_seconds: float,
+    cap_seconds: float,
+    retry_after_seconds: Optional[float] = None,
+    jitter: Callable[[], float] = random.random,
+) -> float:
+    """The wait after failed attempt ``attempt`` (1-based).
+
+    Exponential (``base * 2**(attempt-1)``, at most ``cap``) with jitter (50-100% of the
+    step), raised to the server's ``Retry-After`` when that asks for longer, and never
+    longer than ``cap``.
+    """
+    step = min(cap_seconds, base_seconds * 2 ** (attempt - 1))
+    delay = step * (0.5 + jitter() / 2)
+    return min(cap_seconds, max(delay, retry_after_seconds or 0.0))
 
 
 @dataclass
@@ -140,16 +192,22 @@ class ExportOptions:
             reported missing, never silently passed) and ``on_error`` is told. The ending
             thread never blocks. Default 4096.
         max_attempts: Attempts per Event (the first included) before its slot is FAILED.
-            Only a transport error (``httpx.TransportError``: connect, timeout, reset) is
-            retried; a refused span, an HTTP error status or a rejection is final because a
-            retry would fail the same way. DUPLICATE EVENT ID POLICY: when Sentinel refuses a
+            RETRY POLICY (the same in every Probe SDK, ``sdk/README.md``): a transport error
+            (``httpx.TransportError``: connect, timeout, reset) and HTTP 408, 425, 429, 500,
+            502, 503 and 504 are retried; every other HTTP status, a refused span and a
+            rejection is final because a retry would fail the same way. A slot is marked
+            EXPORTED only after a 200 with zero rejected spans, so ``complete_through`` never
+            passes a failed or in-flight export. DUPLICATE EVENT ID POLICY: when Sentinel refuses a
             second delivery of an Event id it holds (``evidence_conflict`` /
             ``identity_conflict``), ``on_error`` receives ``DuplicateEventId`` (reason
             ``"duplicate-event-id"``), the slot stays FAILED, ``complete_through`` never
             passes it (missing evidence never looks complete) and nothing is retried; any
-            other rejection (``slot_conflict``) also stays FAILED. Default 3.
-        backoff_seconds: Wait before attempt ``n + 1`` is ``backoff_seconds * n``.
-            Default 0.5.
+            other rejection (``slot_conflict``) also stays FAILED. Default 5.
+        backoff_seconds: Base wait. The wait before attempt ``n + 1`` is
+            ``backoff_seconds * 2**(n-1)`` with jitter (50-100% of the step), raised to a
+            ``Retry-After`` the server sent on a 429 or 503, and never longer than
+            ``max_backoff_seconds``. Default 0.1.
+        max_backoff_seconds: Cap on every retry wait, ``Retry-After`` included. Default 5.
         failed_retry_interval_seconds: A span whose slot ended FAILED on a transport error is
             kept (up to ``max_retained_failed``, oldest evicted) and re-exported this often by
             the worker; success marks the slot EXPORTED, so ``complete_through`` catches up
@@ -165,8 +223,9 @@ class ExportOptions:
     on_error: Optional[Callable[[BaseException], None]] = None
     synchronous: bool = False
     queue_size: int = 4096
-    max_attempts: int = 3
-    backoff_seconds: float = 0.5
+    max_attempts: int = 5
+    backoff_seconds: float = 0.1
+    max_backoff_seconds: float = 5.0
     failed_retry_interval_seconds: float = 15.0
     max_failed_retry_rounds: int = 8
     max_retained_failed: int = 1024
@@ -177,7 +236,9 @@ class ExportOptions:
             raise ValueError("queue_size must be at least 1")
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
-        if self.backoff_seconds < 0 or self.failed_retry_interval_seconds < 0:
+        if self.backoff_seconds < 0 or self.max_backoff_seconds < 0:
+            raise ValueError("backoff must not be negative")
+        if self.failed_retry_interval_seconds < 0:
             raise ValueError("backoff and retry intervals must not be negative")
         if self.max_retained_failed < 0 or self.max_failed_retry_rounds < 0:
             raise ValueError("retention bounds must not be negative")
@@ -369,12 +430,17 @@ class OtlpSpanProcessor(SpanProcessor):
                 return
             except Exception as failure:  # noqa: BLE001 - classified below
                 error = failure
-                if not _is_transport_error(failure):
+                if not is_retryable(failure):
                     self._mark(slot, exported=False)
                     self._report(failure)
                     return
                 if attempt < options.max_attempts and self._sleep(
-                    options.backoff_seconds * attempt
+                    retry_delay_seconds(
+                        attempt,
+                        options.backoff_seconds,
+                        options.max_backoff_seconds,
+                        getattr(failure, "retry_after_seconds", None),
+                    )
                 ):
                     continue
                 break
@@ -407,6 +473,8 @@ class OtlpSpanProcessor(SpanProcessor):
                 RuntimeError(f"Sentinel's answer to a trace export does not decode: {undecodable}")
             ) from undecodable
         except ExportError as refused_export:
+            if is_retryable(refused_export):
+                raise  # a retryable status: the caller's retry policy decides
             raise _Final(refused_export) from refused_export
         except SpanRejected as refused_span:
             raise _Final(refused_span) from refused_span
@@ -475,7 +543,7 @@ class OtlpSpanProcessor(SpanProcessor):
             self._report(refused.error)
             return
         except Exception as failure:  # noqa: BLE001
-            if not _is_transport_error(failure):
+            if not is_retryable(failure):
                 self._report(failure)
                 return
             self._log(f"retry of {_name(entry.span)!r} failed: {failure}")
@@ -536,10 +604,6 @@ class _Final(Exception):
 
 class _Filtered(Exception):
     """The Event Filter dropped the Event."""
-
-
-def _is_transport_error(error: BaseException) -> bool:
-    return isinstance(error, httpx.TransportError)
 
 
 def _name(span) -> str:

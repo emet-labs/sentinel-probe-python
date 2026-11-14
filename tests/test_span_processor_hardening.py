@@ -29,7 +29,12 @@ from sentinel_probe_sdk.emission.otel_bridge import Options, new_probe_tracer
 from sentinel_probe_sdk.emission.sequence import SequenceAllocator, Slot
 from sentinel_probe_sdk.emission.span_to_event import SpanRejected, contract_attributes
 from sentinel_probe_sdk.otlp.errors import DuplicateEventId, ExportError
-from sentinel_probe_sdk.otlp.export import OtlpClient, OtlpSpanProcessor, RateLimitedLog
+from sentinel_probe_sdk.otlp.export import (
+    OtlpClient,
+    OtlpSpanProcessor,
+    RateLimitedLog,
+    retry_delay_seconds,
+)
 
 E = 1_794_000_000_000
 _START = 1_700_000_000_000_000_000
@@ -342,6 +347,107 @@ def test_an_http_error_status_is_not_retried():
     assert isinstance(errors[0], ExportError) and "bad span" in str(errors[0])
     assert allocator.declaration().complete_through == 0
     tracer.provider.shutdown()
+
+
+@pytest.mark.parametrize("status", [408, 425, 429, 500, 502, 503, 504])
+def test_a_retryable_http_status_is_retried_then_exported(status):
+    fake = Sentinel((status, b"later"), (status, b"later"), 200)
+    allocator = SequenceAllocator(now_unix_ns=clock)
+    tracer, errors = make(fake, allocator, backoff_seconds=0, failed_retry_interval_seconds=0)
+    end(tracer)
+    assert eventually(lambda: allocator.declaration().complete_through == 1)
+    assert len(fake.requests) == 3
+    assert errors == []
+    tracer.provider.shutdown()
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 413, 422, 501])
+def test_every_other_http_status_is_final(status):
+    fake = Sentinel((status, b"no"), 200)
+    allocator = SequenceAllocator(now_unix_ns=clock)
+    tracer, errors = make(fake, allocator, backoff_seconds=0, failed_retry_interval_seconds=0)
+    end(tracer)
+    assert eventually(lambda: len(errors) == 1)
+    assert len(fake.requests) == 1
+    assert isinstance(errors[0], ExportError) and errors[0].status == status
+    assert allocator.declaration().complete_through == 0
+    tracer.provider.shutdown()
+
+
+def test_a_retryable_status_that_outlasts_the_attempts_fails_the_slot_until_a_retry_exports_it():
+    fake = Sentinel(*[(503, b"busy")] * 5)  # five attempts fail, then the deferred retry gets 200
+    allocator = SequenceAllocator(now_unix_ns=clock)
+    tracer, errors = make(fake, allocator, backoff_seconds=0, failed_retry_interval_seconds=0.05)
+    end(tracer)
+    assert eventually(lambda: len(errors) == 1)
+    assert eventually(lambda: allocator.declaration().complete_through == 1)
+    assert len(fake.requests) == 6
+    tracer.provider.shutdown()
+
+
+def test_the_defaults_are_the_standard_retry_policy():
+    options = ExportOptions()
+    assert (options.max_attempts, options.backoff_seconds, options.max_backoff_seconds) == (
+        5,
+        0.1,
+        5.0,
+    )
+
+
+def test_the_retry_delay_is_exponential_with_jitter_and_capped():
+    low, high = (lambda: 0.0), (lambda: 1.0)
+    assert [retry_delay_seconds(n, 0.1, 5.0, jitter=high) for n in (1, 2, 3, 4)] == [
+        pytest.approx(0.1),
+        pytest.approx(0.2),
+        pytest.approx(0.4),
+        pytest.approx(0.8),
+    ]
+    assert retry_delay_seconds(2, 0.1, 5.0, jitter=low) == pytest.approx(0.1)
+    assert retry_delay_seconds(30, 0.1, 5.0, jitter=high) == 5.0
+    assert retry_delay_seconds(1, 0.1, 5.0, retry_after_seconds=2.0, jitter=high) == 2.0
+    assert retry_delay_seconds(1, 0.1, 5.0, retry_after_seconds=3600.0, jitter=high) == 5.0
+    assert retry_delay_seconds(1, 0.1, 5.0, retry_after_seconds=0.0, jitter=high) == pytest.approx(
+        0.1
+    )
+
+
+class _RetryAfterSentinel(Sentinel):
+    def __call__(self, request):
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            return httpx.Response(self.status, headers={"Retry-After": self.header}, content=b"")
+        return httpx.Response(200, content=b"")
+
+
+@pytest.mark.parametrize(
+    ("status", "header", "expected"),
+    [(429, "2", 2.0), (503, "3600", 5.0), (500, "4", None)],
+)
+def test_retry_after_is_honored_on_429_and_503_and_capped(monkeypatch, status, header, expected):
+    waits = []
+    monkeypatch.setattr(
+        OtlpSpanProcessor, "_sleep", lambda self, seconds: waits.append(seconds) or True
+    )
+    fake = _RetryAfterSentinel()
+    fake.status, fake.header = status, header
+    allocator = SequenceAllocator(now_unix_ns=clock)
+    tracer, errors = make(fake, allocator, synchronous=True, failed_retry_interval_seconds=0)
+    end(tracer)
+    assert errors == [] and allocator.declaration().complete_through == 1
+    assert len(waits) == 1
+    if expected is None:
+        assert waits[0] <= 0.1  # a 500 ignores Retry-After: plain backoff
+    else:
+        assert waits[0] == expected
+    tracer.provider.shutdown()
+
+
+def test_an_http_date_retry_after_is_parsed():
+    from sentinel_probe_sdk.otlp.export import _retry_after_seconds
+
+    assert _retry_after_seconds(429, "Wed, 21 Oct 2015 07:28:00 GMT") == 0.0
+    assert _retry_after_seconds(429, "garbage") is None
+    assert _retry_after_seconds(503, None) is None
 
 
 def _refusal(message: str) -> bytes:

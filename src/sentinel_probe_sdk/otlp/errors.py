@@ -6,6 +6,8 @@ permit, and a wait that exhausts the transport budget is a timeout.
 
 from __future__ import annotations
 
+from typing import Optional
+
 
 class DecideNotDialed(Exception):
     """The live Probe path did not call ``SentinelDecisionService.Decide``."""
@@ -37,9 +39,11 @@ class ExportError(Exception):
     #: The most response-body characters an error message carries.
     BODY_PREVIEW_CHARS = 512
 
-    def __init__(self, status: int, body: bytes):
+    def __init__(self, status: int, body: bytes, retry_after_seconds: Optional[float] = None):
         self.status = status
         self.body = body
+        #: The server's ``Retry-After`` on a 429 or 503, in seconds; ``None`` otherwise.
+        self.retry_after_seconds = retry_after_seconds
         preview = bytes(body or b"").decode("utf-8", errors="replace").strip()
         if len(preview) > self.BODY_PREVIEW_CHARS:
             preview = preview[: self.BODY_PREVIEW_CHARS] + "..."

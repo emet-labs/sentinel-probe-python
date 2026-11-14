@@ -121,7 +121,7 @@ def test_the_slot_is_stamped_at_start_and_marked_exported_on_a_clean_200():
 
 
 def test_a_rejection_an_error_or_an_undecodable_answer_marks_failed():
-    client, received = sentinel([(200, "0a020801"), (500, ""), (200, "0a0508"), (200, "")])
+    client, received = sentinel([(200, "0a020801"), (400, ""), (200, "0a0508"), (200, "")])
     allocator = SequenceAllocator(now_unix_ns=clock)
     errors = []
     tracer = tracer_for(client, allocator, errors)
