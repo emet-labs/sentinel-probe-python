@@ -33,12 +33,23 @@ _WAIT_CEILING_NS = 50_000_000
 class LogReceiver:
     """The Probe's return path for OTLP logs."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 0):
-        """Bind ``host:port`` (default loopback, any free port). ``port`` 0 picks one."""
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        *,
+        now_ns: Optional[Callable[[], int]] = None,
+    ):
+        """Bind ``host:port`` (default loopback, any free port). ``port`` 0 picks one.
+
+        ``now_ns`` is the monotonic clock a decision wait reads, defaulting to
+        ``time.monotonic_ns``. A test passes its own so no wait reads a wall clock.
+        """
         if not host:
             raise ValueError("the log receiver host must not be empty")
         if not 0 <= port <= 65535:
             raise ValueError("the log receiver port must be 0..65535")
+        self._now_ns = now_ns if now_ns is not None else _monotonic_ns
         self._lock = threading.Lock()
         self._verdicts = []
         self._filters = []
@@ -132,19 +143,21 @@ class LogReceiver:
     def wait_for_decision(self, request_id: str, budget_ns: Optional[int], now_ns=None):
         """Block until the matching DecideResponse arrives or the budget is exhausted.
 
-        ``now_ns`` defaults to ``time.monotonic_ns``. Tests pass their own clock.
-        The budget arithmetic is ``remaining_budget_ns``: a exhausted budget raises
-        ``DecisionTimeout`` and does not return a permit.
+        ``now_ns`` defaults to the receiver's clock (``time.monotonic_ns`` unless the
+        constructor was given one). A stored answer wins before any clock read. An absent
+        or zero budget does not wait and reads no clock. The budget arithmetic is
+        ``remaining_budget_ns``: an exhausted budget raises ``DecisionTimeout`` and does
+        not return a permit.
         """
         if now_ns is None:
-            now_ns = _monotonic_ns
+            now_ns = self._now_ns
         event = threading.Event()
         with self._lock:
             self._waiters[request_id] = event
             pending = self._ready.pop(request_id, _MISSING)
         if pending is not _MISSING:
             return _unwrap(pending)
-        if budget_ns is None:
+        if not budget_ns:
             raise DecisionTimeout(request_id)
         anchor = now_ns()
         while True:

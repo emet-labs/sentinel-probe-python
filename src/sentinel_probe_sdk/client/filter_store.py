@@ -44,15 +44,18 @@ def _epoch_of(filter) -> Optional[int]:
     return filter.epoch
 
 
-def _equal_epoch(a: Optional[int], b: Optional[int]) -> bool:
-    """Compare two optional epochs BY VALUE.
+def _replaces(held: Optional[int], offered: Optional[int]) -> bool:
+    """Report whether a filter at ``offered`` replaces one held at ``held``.
 
-    Python's ``==`` compares ``int | None`` by value natively, so no pointer-dereference
-    trap exists as it does in Go. The helper exists for parity and readability.
+    An absent offered epoch never replaces; any offered epoch replaces an absent held one;
+    otherwise only a strictly greater epoch replaces. Python ints are unbounded, so the
+    unsigned 64-bit order is the natural ``>``. Mirrors Go's ``replaces``.
     """
-    if a is None or b is None:
-        return a is None and b is None
-    return a == b
+    if offered is None:
+        return False
+    if held is None:
+        return True
+    return offered > held
 
 
 class FilterStore:
@@ -87,27 +90,43 @@ class FilterStore:
             return _epoch_of(self._current)
 
     def set(self, filter) -> bool:
-        """Swap in a new filter. Reports whether the store was actually updated.
+        """Swap in a new filter under the epoch order. Reports whether the store was
+        actually updated.
 
-        True when the epoch changed or when this is the first ``set``; false when an equal
-        epoch is re-pushed.
+        Epochs are unsigned and only move forward (ADR-0006). With *held* the held filter's
+        epoch and *new* the offered one's, either of which may be absent:
 
-        Mirrors the TypeScript reference, including the subtle case where the held filter
-        and the new filter both carry no epoch: that still counts as an update on the first
-        ``set``, because the "not first set" conjunct is what makes the no-op branch
-        reachable.
+        - Nothing held: any filter applies, including epoch 0 and an epoch-less one.
+        - Held is absent: a filter with an epoch (including 0) replaces it; an epoch-less
+          one is a no-op.
+        - Held is present: only a strictly greater epoch replaces it. An equal epoch is a
+          no-op, the ordinary at-least-once re-delivery. A lower or absent epoch is
+          refused, so a reordered or replayed push never downgrades the filter or the
+          acknowledged epoch.
+
+        A ``set`` that returns False keeps the held reference and changes no later
+        comparison; it raises nothing and logs nothing. ``None`` counts as epoch-less.
+
+        An equal epoch is never applied, even when its content differs. The server rewrites
+        the current epoch in place when its Readiness flips Warming to Active, so whether a
+        Probe should accept that flip at an equal epoch is an open question (#534); the
+        store keeps its earlier behaviour until it is decided. After a server store
+        reset, epochs restart from 1 and the store refuses them until the Probe
+        restarts; restarting is the recovery.
+
+        Mirrors the TypeScript reference.
         """
         with self._lock:
             held = self._current
-            if held is not None and _equal_epoch(_epoch_of(held), _epoch_of(filter)):
-                return False  # epoch unchanged and not the first set -> no update
+            if held is not None and not _replaces(_epoch_of(held), _epoch_of(filter)):
+                return False  # equal, older, or epoch-less: keep the held filter
             self._current = filter
             return True
 
     def should_refresh(self, new_epoch: Optional[int]) -> bool:
-        """Report whether an announced epoch differs from the held one.
+        """Report whether an announced epoch is strictly newer than the held one.
 
-        No filter held means refresh; no announced epoch means there is nothing to compare
+        No epoch held means refresh; no announced epoch means there is nothing to compare
         against, so do not refresh.
 
         S1 fix: this method inlines the epoch read via ``_epoch_of`` rather than calling
@@ -117,7 +136,7 @@ class FilterStore:
         with self._lock:
             held = _epoch_of(self._current)
             if held is None:
-                return True  # no filter held -> refresh
+                return True  # no epoch held -> refresh
             if new_epoch is None:
                 return False  # no new epoch to compare
-            return not _equal_epoch(held, new_epoch)
+            return new_epoch > held

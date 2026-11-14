@@ -190,3 +190,82 @@ def test_http_receiver_accepts_gzip_and_rejects_a_string_body():
         assert wrong_type.status_code == 415
     finally:
         receiver.close()
+
+
+class _ScriptedClock:
+    """An injected monotonic clock. ``on_read`` runs before each read returns, so a test
+    can deliver a log in the middle of a wait without sleeping or reading a wall clock."""
+
+    def __init__(self, readings, on_read=None):
+        self.readings = list(readings)
+        self.on_read = on_read
+        self.reads = 0
+
+    def __call__(self):
+        self.reads += 1
+        if self.on_read is not None:
+            self.on_read(self.reads)
+        return self.readings.pop(0)
+
+
+def test_decide_func_returns_an_answer_that_arrives_after_the_ask():
+    holder = {}
+
+    def deliver(read):
+        # The second read is the first budget check after the wait was registered.
+        if read == 2:
+            holder["receiver"].accept(_decision("req-late", _PERMIT))
+
+    clock = _ScriptedClock([0, 1_000_000, 1_000_000], on_read=deliver)
+    receiver = LogReceiver(now_ns=clock)
+    holder["receiver"] = receiver
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"), _Dial(), log_receiver=receiver)
+    request = decision_pb2.DecideRequest(
+        request_id="req-late", remaining_transport_budget_nanoseconds=40_000_000
+    )
+    response, err = client.decide_func()(request)
+    assert err is None
+    assert response.action == _PERMIT
+    assert clock.readings == []
+    receiver.close()
+
+
+def test_decide_func_fails_when_the_budget_expires():
+    # Still waiting at budget - 1 (a 1 ns slice), expired at the budget.
+    clock = _ScriptedClock([0, 39_999_999, 39_999_999, 40_000_000])
+    receiver = LogReceiver(now_ns=clock)
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"), _Dial(), log_receiver=receiver)
+    request = decision_pb2.DecideRequest(
+        request_id="req-expired", remaining_transport_budget_nanoseconds=40_000_000
+    )
+    response, err = client.decide_func()(request)
+    assert response is None
+    assert isinstance(err, DecisionTimeout)
+    assert clock.readings == []
+    receiver.close()
+
+
+def test_zero_and_absent_budgets_do_not_wait_or_read_the_clock():
+    clock = _ScriptedClock([])
+    receiver = LogReceiver(now_ns=clock)
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"), _Dial(), log_receiver=receiver)
+    for request in (
+        decision_pb2.DecideRequest(request_id="req-none"),
+        decision_pb2.DecideRequest(request_id="req-zero", remaining_transport_budget_nanoseconds=0),
+    ):
+        response, err = client.decide_func()(request)
+        assert response is None
+        assert isinstance(err, DecisionTimeout)
+    assert clock.reads == 0
+    receiver.close()
+
+
+def test_a_pushed_filter_with_an_older_epoch_does_not_downgrade_the_client():
+    receiver = LogReceiver()
+    client = ProbeClient(Config(source_handle="sagashop-order"), _Dial(), log_receiver=receiver)
+    for epoch in (9, 3):
+        event_filter = filter_pb2.EventFilter()
+        event_filter.epoch = epoch
+        receiver.accept(_log("sentinel.model.v1.EventFilter", event_filter.SerializeToString()))
+    assert client.acknowledged_epoch() == 9
+    receiver.close()
