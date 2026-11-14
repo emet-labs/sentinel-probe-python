@@ -86,6 +86,30 @@ class _Periphery:
         raise AssertionError("sentinel-periphery did not listen\n" + "".join(lines))
 
 
+def _evaluations_settled(base: str, http: httpx.Client):
+    """Return once periphery has finished every evaluation requested before the call.
+
+    An OTLP ack means the evidence is stored; evaluation and the Verdict push run on
+    periphery's evaluation worker after the response (#454). Read ``requested`` once
+    from ``GET /v1/evaluations/queue`` and poll until ``completed`` reaches it.
+    """
+    target = None
+    deadline = time.monotonic() + 20
+    while True:
+        response = http.get(base + "/v1/evaluations/queue")
+        assert response.status_code == 200, response.text
+        counters = response.json()
+        if target is None:
+            target = counters["requested"]
+        if counters["completed"] >= target:
+            # A failed pass still completes its requests; this stack never fails one.
+            assert counters["failed_passes"] == 0, counters
+            return
+        if time.monotonic() > deadline:
+            raise AssertionError(f"evaluations did not settle: {counters}")
+        time.sleep(0.01)
+
+
 def _cover(base: str, http: httpx.Client):
     signal = producer_completeness_signal(
         sequence_epoch=7,
@@ -166,6 +190,7 @@ def test_charge_then_linked_ship_observes_a_verdict():
                 None,
                 {"sagashop.payment.status": "success", "sagashop.order.id": "order-1001"},
             )
+            _evaluations_settled(periphery.base, http)
             assert receiver.verdicts() == []
             _emit(
                 periphery.base,
@@ -176,6 +201,7 @@ def test_charge_then_linked_ship_observes_a_verdict():
                 "01f0c0ffee-charge",
                 {"sagashop.order.id": "order-1001"},
             )
+            _evaluations_settled(periphery.base, http)
             verdicts = receiver.verdicts()
             assert verdicts, "the log receiver must observe a Verdict"
             assert any(
@@ -210,6 +236,7 @@ def test_ship_without_charge_is_not_satisfy():
                 None,
                 {"sagashop.order.id": "order-2002"},
             )
+            _evaluations_settled(periphery.base, http)
             verdicts = receiver.verdicts()
             assert verdicts, "a covered ship still returns a Verdict"
             assert all(verdict.outcome != _SATISFY for verdict in verdicts)
