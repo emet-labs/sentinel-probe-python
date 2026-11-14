@@ -35,8 +35,15 @@ dev = [
 # incompatible with the 3.9 pin. A hand-written httpx transport is the pragmatic choice.
 # Revisit when the floor moves to 3.10+.
 
+# The wheel carries two roots: the hand-written package under src/ and the generated proto
+# modules under gen/ (a `sentinel` namespace package, imported as
+# `from sentinel.model.v1 import ...`, never `sentinel_probe_sdk.gen`). Shipping only src/
+# produced a wheel that failed on import with "No module named 'sentinel'". gen/ is
+# gitignored here and committed in the published mirror.
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "gen"]
+include = ["sentinel_probe_sdk*", "sentinel*"]
+namespaces = true
 
 [tool.ruff]
 target-version = "py39"
