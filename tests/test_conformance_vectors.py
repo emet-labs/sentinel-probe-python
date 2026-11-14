@@ -53,6 +53,9 @@ def load(relative):
     elif version == "1.1.0":
         if value["kind"] != "otlp_signal":
             raise Rejected("unknown-token")
+    elif version == "1.2.0":
+        if value["kind"] not in {"decision_wait", "filter_store"}:
+            raise Rejected("unknown-token")
     elif version == "1.3.0":
         if value["kind"] != "sequence_completeness":
             raise Rejected("unknown-token")
@@ -76,13 +79,15 @@ def load(relative):
 
 def test_manifest_dispatches_every_known_suite():
     manifest = json.loads((ROOT / "manifest-v1.json").read_text(encoding="utf-8"))
-    assert manifest["format_version"] == "1.3.0"
+    assert manifest["format_version"] == "1.4.0"
     assert [entry["kind"] for entry in manifest["suites"]] == [
         "spec_match",
         "int128",
         "enforcement_gate",
         "otlp_signal",
         "sequence_completeness",
+        "decision_wait",
+        "filter_store",
     ]
     for entry in manifest["suites"]:
         assert load(entry["path"])["kind"] == entry["kind"]

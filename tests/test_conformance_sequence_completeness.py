@@ -39,7 +39,7 @@ def _load(relative):
 
 def _suite():
     manifest = _load("manifest-v1.json")
-    assert manifest["format_version"] == "1.3.0"
+    assert manifest["format_version"] == "1.4.0"
     paths = [
         entry["path"] for entry in manifest["suites"] if entry["kind"] == "sequence_completeness"
     ]
