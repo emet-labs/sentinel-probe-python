@@ -91,6 +91,11 @@ class SpanConversion:
     event_id: str = ""
     """The reserved ``sentinel.event.id`` the producer assigned at span start."""
 
+    allow_unattributed_remote_parent: bool = False
+    """Accept a span whose parent is REMOTE and carries no ``sentinel.parent.event.id`` (its
+    caller is not a Probe). The event has no causal predecessor from that parent; a span id is
+    never substituted. A LOCAL parent without the id is still refused."""
+
     on_malformed_link: Optional[Callable[[str, str], None]] = None
     """When non-None, called once per causal predecessor that had to fall back to a hex span
     ID because the producer contract was violated. ``source`` is
@@ -146,17 +151,25 @@ def span_to_event(conversion: SpanConversion):
     event.claimed_capabilities.extend(_agree_capabilities(attrs, conversion.claimed_capabilities))
     event.claimed_sensitivity = _agree_sensitivity(attrs, conversion.claimed_sensitivity)
     event.causal_predecessor_ids.extend(
-        _collect_causal_predecessors(span, conversion.on_malformed_link)
+        _collect_causal_predecessors(
+            span,
+            conversion.on_malformed_link,
+            allow_unattributed_remote_parent=conversion.allow_unattributed_remote_parent,
+        )
     )
     return event
 
 
-def event_from_ended_span(span):
+def event_from_ended_span(span, *, allow_unattributed_remote_parent: bool = False):
     """Read a ProducerEvent from an ended span's #398 attributes.
 
     Every required contract field must already be on the span. This is the mapping
     the OTLP exporter refuses to send when it fails, and it agrees with
     ``span_to_event`` when that conversion carries the same values.
+
+    ``allow_unattributed_remote_parent`` accepts a span whose remote parent carries no
+    ``sentinel.parent.event.id``: the Event is a causal root (see
+    ``is_unattributed_remote_parent``). A local parent without the id is still refused.
     """
     from sentinel.model.v1 import event_pb2
 
@@ -192,8 +205,24 @@ def event_from_ended_span(span):
     capabilities = _capabilities_from_span(attrs)
     event.claimed_capabilities.extend([] if capabilities is None else capabilities)
     event.claimed_sensitivity = _sensitivity_value(sensitivity_name)
-    event.causal_predecessor_ids.extend(_collect_causal_predecessors(span, None))
+    event.causal_predecessor_ids.extend(
+        _collect_causal_predecessors(
+            span, None, allow_unattributed_remote_parent=allow_unattributed_remote_parent
+        )
+    )
     return event
+
+
+def is_unattributed_remote_parent(span) -> bool:
+    """Report whether the span's parent is remote and no ``sentinel.parent.event.id`` names it.
+
+    That is the shape of a span whose caller is not a Probe (a browser, curl, a harness,
+    an uninstrumented service): it carries a W3C ``traceparent`` and no Event id.
+    """
+    parent = _span_parent(span)
+    if not _is_valid_span_context(parent) or not getattr(parent, "is_remote", False):
+        return False
+    return _optional_string(_span_attributes(span), AttributeParentEventID) is None
 
 
 def contract_attributes(
@@ -349,7 +378,10 @@ def _map_value(value, key: str = "value") -> Optional[Any]:
 
 
 def _collect_causal_predecessors(
-    span, on_malformed_link: Optional[Callable[[str, str], None]]
+    span,
+    on_malformed_link: Optional[Callable[[str, str], None]],
+    *,
+    allow_unattributed_remote_parent: bool = False,
 ) -> List[str]:
     """Read the parent edge and every link edge, in that order.
 
@@ -365,7 +397,9 @@ def _collect_causal_predecessors(
         raise SpanRejected("missing sentinel.parent.event.id")
     else:
         parent = _span_parent(span)
-        if _is_valid_span_context(parent):
+        if allow_unattributed_remote_parent and is_unattributed_remote_parent(span):
+            pass  # a causal root: the remote caller is not a Probe, so there is no edge
+        elif _is_valid_span_context(parent):
             span_id = _span_id_hex(parent)
             if on_malformed_link is not None:
                 on_malformed_link(MalformedLinkSourceParent, span_id)

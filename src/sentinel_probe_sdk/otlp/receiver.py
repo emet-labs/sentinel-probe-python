@@ -1,6 +1,9 @@
 """Loopback OTLP log receiver.
 
-Binds ``127.0.0.1`` and serves ``POST /v1/logs``. Identity and gzip are accepted.
+Binds ``127.0.0.1`` by default and serves ``POST /v1/logs``. A containerised Probe passes
+``host="0.0.0.0"`` (and a fixed ``port``) so Sentinel can reach it across the container
+network; that exposes an unauthenticated listener, so bind the narrowest interface the
+network needs. Identity and gzip are accepted.
 Verdict, EventFilter, and DecideResponse are decoded. An unspecified decision
 action is an error. The gate waits here instead of dialing Decide.
 """
@@ -8,6 +11,8 @@ action is an error. The gate waits here instead of dialing Decide.
 from __future__ import annotations
 
 import gzip
+import ipaddress
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, List, Optional
@@ -28,25 +33,40 @@ _WAIT_CEILING_NS = 50_000_000
 class LogReceiver:
     """The Probe's return path for OTLP logs."""
 
-    def __init__(self):
+    def __init__(self, host: str = "127.0.0.1", port: int = 0):
+        """Bind ``host:port`` (default loopback, any free port). ``port`` 0 picks one."""
+        if not host:
+            raise ValueError("the log receiver host must not be empty")
+        if not 0 <= port <= 65535:
+            raise ValueError("the log receiver port must be 0..65535")
         self._lock = threading.Lock()
         self._verdicts = []
         self._filters = []
         self._listeners: List[Callable] = []
         self._ready = {}
         self._waiters = {}
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        server_class = _Server6 if _is_ipv6(host) else _Server4
+        self._httpd = server_class((host, port), _Handler)
         self._httpd.receiver = self
-        host, port = self._httpd.server_address
-        if host != "127.0.0.1":
-            self._httpd.server_close()
-            raise RuntimeError("the log receiver only binds 127.0.0.1")
-        self._url = f"http://{host}:{port}/v1/logs"
+        bound_host, bound_port = self._httpd.server_address[:2]
+        self._address = (str(bound_host), int(bound_port))
+        # A wildcard bind is not a place to dial: the URL names this machine's loopback.
+        if _is_wildcard(bound_host):
+            url_host = "[::1]" if _is_ipv6(host) else "127.0.0.1"
+        else:
+            url_host = f"[{bound_host}]" if _is_ipv6(str(bound_host)) else str(bound_host)
+        self._url = f"http://{url_host}:{bound_port}/v1/logs"
         self._thread: Optional[threading.Thread] = None
 
     @property
     def url(self) -> str:
+        """A URL that reaches this receiver from the same machine."""
         return self._url
+
+    @property
+    def address(self) -> tuple:
+        """The ``(host, port)`` actually bound. A wildcard bind reports ``0.0.0.0`` or ``::``."""
+        return self._address
 
     def start(self) -> LogReceiver:
         if self._thread is not None:
@@ -146,6 +166,29 @@ class LogReceiver:
             waiter = self._waiters.get(request_id)
         if waiter is not None:
             waiter.set()
+
+
+class _Server4(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class _Server6(ThreadingHTTPServer):
+    daemon_threads = True
+    address_family = socket.AF_INET6
+
+
+def _is_ipv6(host: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _is_wildcard(host) -> bool:
+    try:
+        return ipaddress.ip_address(str(host)).is_unspecified
+    except ValueError:
+        return False
 
 
 def _unwrap(pending):

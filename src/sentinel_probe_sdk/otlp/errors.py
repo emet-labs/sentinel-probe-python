@@ -34,7 +34,14 @@ class UnsupportedEncoding(Exception):
 class ExportError(Exception):
     """Sentinel refused an OTLP/HTTP protobuf export."""
 
+    #: The most response-body characters an error message carries.
+    BODY_PREVIEW_CHARS = 512
+
     def __init__(self, status: int, body: bytes):
         self.status = status
         self.body = body
-        super().__init__(f"OTLP export failed: HTTP {status}")
+        preview = bytes(body or b"").decode("utf-8", errors="replace").strip()
+        if len(preview) > self.BODY_PREVIEW_CHARS:
+            preview = preview[: self.BODY_PREVIEW_CHARS] + "..."
+        detail = f": {preview}" if preview else ""
+        super().__init__(f"OTLP export failed: HTTP {status}{detail}")

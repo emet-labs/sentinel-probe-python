@@ -23,6 +23,7 @@ from sentinel_probe_sdk.emission.span_to_event import (
     _span_parent,
     _start_nanoseconds,
     event_from_ended_span,
+    is_unattributed_remote_parent,
 )
 from sentinel_probe_sdk.otlp.errors import RejectedLog, UnspecifiedDecisionAction
 
@@ -49,13 +50,21 @@ class DecodedLog:
         self.message = message
 
 
-def encode_trace_export(spans) -> bytes:
+def encode_trace_export(spans, *, allow_unattributed_remote_parent: bool = False) -> bytes:
     """Encode ended spans as one uncompressed ``ExportTraceServiceRequest``.
 
     ``event_from_ended_span`` runs first. A span that would store a span id as
     causality is not encoded.
+
+    With ``allow_unattributed_remote_parent`` a span whose remote parent carries no
+    ``sentinel.parent.event.id`` is encoded as a causal root: its parent span id is left out
+    of the copy sent to Sentinel (the periphery refuses a parent span id with no parent
+    Event id). The span object itself is not changed.
     """
-    encoded = [_encode_span(span) for span in spans]
+    encoded = [
+        _encode_span(span, allow_unattributed_remote_parent=allow_unattributed_remote_parent)
+        for span in spans
+    ]
     request = trace_service_pb2.ExportTraceServiceRequest(
         resource_spans=[
             trace_pb2.ResourceSpans(
@@ -102,8 +111,9 @@ def decode_return_logs(body: bytes) -> List[DecodedLog]:
     return decoded
 
 
-def _encode_span(span) -> trace_pb2.Span:
-    event_from_ended_span(span)
+def _encode_span(span, *, allow_unattributed_remote_parent: bool = False) -> trace_pb2.Span:
+    event_from_ended_span(span, allow_unattributed_remote_parent=allow_unattributed_remote_parent)
+    root = allow_unattributed_remote_parent and is_unattributed_remote_parent(span)
     context = getattr(span, "context", None)
     parent = _span_parent(span)
     proto_links = []
@@ -119,7 +129,9 @@ def _encode_span(span) -> trace_pb2.Span:
     return trace_pb2.Span(
         trace_id=_id_bytes(context, "trace_id", 16),
         span_id=_id_bytes(context, "span_id", 8),
-        parent_span_id=_id_bytes(parent, "span_id", 8) if _parent_bytes(parent) else b"",
+        parent_span_id=(
+            b"" if root else _id_bytes(parent, "span_id", 8) if _parent_bytes(parent) else b""
+        ),
         name=span.name,
         start_time_unix_nano=_start_nanoseconds(span),
         end_time_unix_nano=span.end_time,

@@ -58,6 +58,12 @@ class ProbeClient:
         if log_receiver is not None:
             log_receiver.add_filter_listener(self.set_filter)
 
+    @property
+    def filter_store(self) -> FilterStore:
+        """The store holding this Probe's EventFilter. Pass it as
+        ``ExportOptions.filter_store`` so the span exporter applies the held Filter."""
+        return self._store
+
     def current_filter(self):
         """Return the EventFilter for this source, or ``None`` before the first refresh.
 

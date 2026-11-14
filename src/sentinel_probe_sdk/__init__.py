@@ -72,7 +72,12 @@ from sentinel_probe_sdk.int128 import (
     time_to_nanoseconds,
     to_big_int,
 )
-from sentinel_probe_sdk.otlp.export import OtlpClient, producer_completeness_signal
+from sentinel_probe_sdk.otlp.export import (
+    ExportOptions,
+    OtlpClient,
+    OtlpSpanProcessor,
+    producer_completeness_signal,
+)
 from sentinel_probe_sdk.otlp.heartbeat import (
     CompletenessHeartbeat,
     CompletenessReport,
@@ -81,6 +86,11 @@ from sentinel_probe_sdk.otlp.heartbeat import (
 )
 from sentinel_probe_sdk.otlp.partial_success import UndecodableResponse, rejected_spans
 from sentinel_probe_sdk.otlp.receiver import LogReceiver
+from sentinel_probe_sdk.propagation import (
+    PARENT_EVENT_ID_HEADER,
+    extract_parent_event_id,
+    inject_parent_event_id,
+)
 
 __all__ = [
     "AttributeAcknowledgedFilterEpoch",
@@ -97,6 +107,7 @@ __all__ = [
     "Config",
     "Deps",
     "EpochDeclaration",
+    "ExportOptions",
     "FilterStore",
     "FilteredRange",
     "GateOptions",
@@ -108,6 +119,8 @@ __all__ = [
     "MalformedLinkSourceParent",
     "Options",
     "OtlpClient",
+    "OtlpSpanProcessor",
+    "PARENT_EVENT_ID_HEADER",
     "ProbeClient",
     "ProbeTracer",
     "SentinelClient",
@@ -129,11 +142,13 @@ __all__ = [
     "build_occurrence_time",
     "contract_attributes",
     "event_from_ended_span",
+    "extract_parent_event_id",
     "from_big_int",
     "from_int64",
     "gate",
     "generate_idempotency_key",
     "generate_request_id",
+    "inject_parent_event_id",
     "load_source_tier_config",
     "new_probe_tracer",
     "parse_source_tier_config",

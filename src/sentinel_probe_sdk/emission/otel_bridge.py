@@ -40,6 +40,10 @@ class Options:
             stamps each span's slot when it starts, unless the span carries both
             sequence attributes, and marks the slot from Sentinel's answer. Requires
             ``endpoint``.
+        export: Optional ``sentinel_probe_sdk.otlp.export.ExportOptions``: the unattributed
+            remote parent option, the held Event Filter, the ``on_error`` callback and the
+            async exporter's queue, retry and flush policy. The default is the bounded
+            asynchronous exporter, which never raises into the host.
     """
 
     tracer_name: str = ""
@@ -49,6 +53,7 @@ class Options:
     source_handle: str = ""
     http_client: Any = None
     sequence: Any = None
+    export: Any = None
 
 
 @dataclass
@@ -184,7 +189,7 @@ def new_probe_tracer(options: Options) -> ProbeTracer:
         from sentinel_probe_sdk.otlp.export import OtlpClient, OtlpSpanProcessor
 
         otlp = OtlpClient(options.endpoint, options.source_handle, options.http_client)
-        processors.append(OtlpSpanProcessor(otlp, options.sequence))
+        processors.append(OtlpSpanProcessor(otlp, options.sequence, options.export))
 
     provider = TracerProvider(**kwargs)
     for processor in processors:

@@ -126,7 +126,7 @@ def test_missing_link_event_id_is_not_exported():
         from opentelemetry.trace import Link
 
         from sentinel_probe_sdk.emission.otel_bridge import _span_context_for
-        from sentinel_probe_sdk.emission.span_to_event import SpanRejected, contract_attributes
+        from sentinel_probe_sdk.emission.span_to_event import contract_attributes
 
         span = tracer.tracer.start_span(
             "sagashop.order.ship.requested",
@@ -141,14 +141,7 @@ def test_missing_link_event_id_is_not_exported():
             links=[Link(context=_span_context_for("missing"))],
             start_time=_START,
         )
-        with pytest_raises(SpanRejected):
-            span.end(end_time=_START + 1)
+        span.end(end_time=_START + 1)  # never raises into the host
     finally:
         tracer.provider.shutdown()
     assert captured == []
-
-
-def pytest_raises(error):
-    import pytest
-
-    return pytest.raises(error)

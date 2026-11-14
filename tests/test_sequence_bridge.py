@@ -13,6 +13,7 @@ from sentinel_probe_sdk.emission.otel_bridge import Options, new_probe_tracer
 from sentinel_probe_sdk.emission.sequence import SequenceAllocator, Slot
 from sentinel_probe_sdk.emission.span_to_event import SpanRejected, contract_attributes
 from sentinel_probe_sdk.otlp.errors import ExportError
+from sentinel_probe_sdk.otlp.export import ExportOptions
 from sentinel_probe_sdk.otlp.partial_success import UndecodableResponse, rejected_spans
 
 E = 1_794_000_000_000
@@ -53,7 +54,10 @@ def sentinel(replies):
     return httpx.Client(transport=httpx.MockTransport(handler)), received
 
 
-def tracer_for(client, allocator):
+def tracer_for(client, allocator, errors=None):
+    export = ExportOptions(
+        synchronous=True, on_error=None if errors is None else errors.append, max_attempts=1
+    )
     return new_probe_tracer(
         Options(
             tracer_name="probe.test",
@@ -61,6 +65,7 @@ def tracer_for(client, allocator):
             source_handle="sagashop-payment",
             http_client=client,
             sequence=allocator,
+            export=export,
         )
     )
 
@@ -118,10 +123,11 @@ def test_the_slot_is_stamped_at_start_and_marked_exported_on_a_clean_200():
 def test_a_rejection_an_error_or_an_undecodable_answer_marks_failed():
     client, received = sentinel([(200, "0a020801"), (500, ""), (200, "0a0508"), (200, "")])
     allocator = SequenceAllocator(now_unix_ns=clock)
-    tracer = tracer_for(client, allocator)
+    errors = []
+    tracer = tracer_for(client, allocator, errors)
     start(tracer, "charge-1").end(end_time=_START + 1)
-    with pytest.raises(ExportError):
-        start(tracer, "charge-2").end(end_time=_START + 1)
+    start(tracer, "charge-2").end(end_time=_START + 1)  # does not raise into the host
+    assert any(isinstance(error, ExportError) for error in errors)
     start(tracer, "charge-3").end(end_time=_START + 1)
     start(tracer, "charge-4").end(end_time=_START + 1)
     assert len(received) == 4
@@ -149,14 +155,15 @@ def test_a_host_reserved_slot_is_left_alone_and_marked():
 def test_a_client_side_refusal_marks_failed_and_posts_nothing():
     client, received = sentinel([])
     allocator = SequenceAllocator(now_unix_ns=clock)
-    tracer = tracer_for(client, allocator)
+    errors = []
+    tracer = tracer_for(client, allocator, errors)
     attributes = host_attributes("charge-1")
     del attributes["sentinel.event.id"]
     span = tracer.tracer.start_span(
         "sagashop.payment.charge.completed", attributes=attributes, start_time=_START
     )
-    with pytest.raises(SpanRejected):
-        span.end(end_time=_START + 1)
+    span.end(end_time=_START + 1)  # does not raise into the host
+    assert [type(error) for error in errors] == [SpanRejected]
     assert received == []
     assert allocator.declaration().complete_through == 0
     allocator.mark_exported(Slot(E, 1))
