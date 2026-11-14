@@ -27,6 +27,14 @@ from sentinel_probe_sdk.config.source_tier import (
     tier_for_handle,
 )
 from sentinel_probe_sdk.emission.otel_bridge import Options, ProbeTracer, new_probe_tracer
+from sentinel_probe_sdk.emission.sequence import (
+    EpochDeclaration,
+    FilteredRange,
+    SequenceAllocator,
+    SequenceDeclaration,
+    SequenceError,
+    Slot,
+)
 from sentinel_probe_sdk.emission.span_to_event import (
     AttributeAcknowledgedFilterEpoch,
     AttributeClaimedCapabilities,
@@ -65,6 +73,13 @@ from sentinel_probe_sdk.int128 import (
     to_big_int,
 )
 from sentinel_probe_sdk.otlp.export import OtlpClient, producer_completeness_signal
+from sentinel_probe_sdk.otlp.heartbeat import (
+    CompletenessHeartbeat,
+    CompletenessReport,
+    HeartbeatError,
+    build_completeness_signal,
+)
+from sentinel_probe_sdk.otlp.partial_success import UndecodableResponse, rejected_spans
 from sentinel_probe_sdk.otlp.receiver import LogReceiver
 
 __all__ = [
@@ -77,12 +92,17 @@ __all__ = [
     "AttributeSequenceEpoch",
     "AttributeSequenceNumber",
     "BuildOccurrenceTime",
+    "CompletenessHeartbeat",
+    "CompletenessReport",
     "Config",
     "Deps",
+    "EpochDeclaration",
     "FilterStore",
+    "FilteredRange",
     "GateOptions",
     "GateOutcome",
     "GateOutcomeKind",
+    "HeartbeatError",
     "LogReceiver",
     "MalformedLinkSourceLink",
     "MalformedLinkSourceParent",
@@ -91,15 +111,21 @@ __all__ = [
     "ProbeClient",
     "ProbeTracer",
     "SentinelClient",
-    "SpanRejected",
+    "SequenceAllocator",
+    "SequenceDeclaration",
+    "SequenceError",
+    "Slot",
     "SourceEntry",
     "SourceTierConfig",
     "SpanConversion",
+    "SpanRejected",
     "SpanToEvent",
     "TierAnchor",
     "TierContributing",
     "TransportOptions",
+    "UndecodableResponse",
     "apply_filter",
+    "build_completeness_signal",
     "build_occurrence_time",
     "contract_attributes",
     "event_from_ended_span",
@@ -112,6 +138,7 @@ __all__ = [
     "new_probe_tracer",
     "parse_source_tier_config",
     "producer_completeness_signal",
+    "rejected_spans",
     "remaining_transport_budget_ns",
     "tier_for_handle",
     "time_to_nanoseconds",

@@ -36,6 +36,10 @@ class Options:
         source_handle: Value of ``x-sentinel-source-handle``. Required when ``endpoint``
             is set.
         http_client: Optional ``httpx.Client``. The caller keeps ownership of it.
+        sequence: Optional ``SequenceAllocator`` for this source (#461). The exporter
+            stamps each span's slot when it starts, unless the span carries both
+            sequence attributes, and marks the slot from Sentinel's answer. Requires
+            ``endpoint``.
     """
 
     tracer_name: str = ""
@@ -44,6 +48,7 @@ class Options:
     endpoint: str = ""
     source_handle: str = ""
     http_client: Any = None
+    sequence: Any = None
 
 
 @dataclass
@@ -54,14 +59,15 @@ class ProbeTracer:
     tracer: Any = None
     provider: Any = None
     otlp: Any = None
+    sequence: Any = None
 
     def emit(
         self,
         name: str,
         *,
         event_id: str,
-        sequence_epoch: int,
-        sequence_number: int,
+        sequence_epoch: Optional[int] = None,
+        sequence_number: Optional[int] = None,
         schema_version: str,
         acknowledged_filter_epoch: int,
         start_time_unix_nano: int,
@@ -76,6 +82,8 @@ class ProbeTracer:
 
         ``start_time_unix_nano`` is the occurrence time. This method does not read
         a clock. A missing causal id on a link refuses the span before it is posted.
+        With a configured ``sequence``, omit both ``sequence_epoch`` and
+        ``sequence_number`` and the allocator assigns the slot.
         """
         from opentelemetry.trace import Link
 
@@ -84,6 +92,13 @@ class ProbeTracer:
             contract_attributes,
         )
 
+        if sequence_epoch is None and sequence_number is None:
+            if self.sequence is None:
+                raise ValueError("sequence_epoch and sequence_number need a configured sequence")
+            slot = self.sequence.allocate()
+            sequence_epoch, sequence_number = slot.epoch, slot.number
+        elif sequence_epoch is None or sequence_number is None:
+            raise ValueError("pass both sequence_epoch and sequence_number, or neither")
         stamped = contract_attributes(
             event_id=event_id,
             sequence_epoch=sequence_epoch,
@@ -161,19 +176,21 @@ def new_probe_tracer(options: Options) -> ProbeTracer:
         kwargs["resource"] = _merge_service_name(options.service_name)
 
     otlp = None
+    if options.sequence is not None and not options.endpoint:
+        raise ValueError("sequence requires endpoint: nothing would mark its slots")
     if options.endpoint:
         if not options.source_handle:
             raise ValueError("source_handle is required when endpoint is set")
         from sentinel_probe_sdk.otlp.export import OtlpClient, OtlpSpanProcessor
 
         otlp = OtlpClient(options.endpoint, options.source_handle, options.http_client)
-        processors.append(OtlpSpanProcessor(otlp))
+        processors.append(OtlpSpanProcessor(otlp, options.sequence))
 
     provider = TracerProvider(**kwargs)
     for processor in processors:
         provider.add_span_processor(processor)
     tracer = provider.get_tracer(options.tracer_name)
-    return ProbeTracer(tracer=tracer, provider=provider, otlp=otlp)
+    return ProbeTracer(tracer=tracer, provider=provider, otlp=otlp, sequence=options.sequence)
 
 
 def _span_context_for(event_id: str):
