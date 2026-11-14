@@ -45,3 +45,29 @@ class ExportError(Exception):
             preview = preview[: self.BODY_PREVIEW_CHARS] + "..."
         detail = f": {preview}" if preview else ""
         super().__init__(f"OTLP export failed: HTTP {status}{detail}")
+
+
+class DuplicateEventId(Exception):
+    """Sentinel refused a second delivery of an Event id it already holds.
+
+    Sentinel named ``evidence_conflict`` or ``identity_conflict``. The refusal is
+    deterministic, so it is not retried, and the span's Sequence slot stays FAILED:
+    that slot number never reached Sentinel as an Event, so ``complete_through`` must
+    not pass it. Missing evidence never looks complete. The Event under that id stays
+    what Sentinel accepted first. This is the error ``ExportOptions.on_error`` receives.
+    """
+
+    #: The stable reason code of this failure.
+    reason = "duplicate-event-id"
+
+    def __init__(self, message: str):
+        self.sentinel_message = message
+        super().__init__(
+            f"Sentinel already holds an Event under this id and refused the redelivery "
+            f"({message}); the slot stays FAILED"
+        )
+
+    @staticmethod
+    def refused_by(message: str) -> bool:
+        """Whether a ``partial_success.error_message`` names a duplicate Event id refusal."""
+        return "evidence_conflict" in message or "identity_conflict" in message

@@ -21,8 +21,12 @@ from opentelemetry.sdk.trace import SpanProcessor
 from sentinel_probe_sdk.emission.span_to_event import SpanRejected, event_from_ended_span
 from sentinel_probe_sdk.filter.apply_filter import apply_filter
 from sentinel_probe_sdk.int128 import from_big_int
-from sentinel_probe_sdk.otlp.errors import ExportError
-from sentinel_probe_sdk.otlp.partial_success import UndecodableResponse, rejected_spans
+from sentinel_probe_sdk.otlp.errors import DuplicateEventId, ExportError
+from sentinel_probe_sdk.otlp.partial_success import (
+    UndecodableResponse,
+    rejected_spans,
+    rejection_of,
+)
 from sentinel_probe_sdk.otlp.wire import encode_completeness_export, encode_trace_export
 
 if TYPE_CHECKING:
@@ -75,6 +79,15 @@ class OtlpClient:
             [span], allow_unattributed_remote_parent=allow_unattributed_remote_parent
         )
         return rejected_spans(self._post("/v1/traces", body))
+
+    def export_span_outcome(
+        self, span, *, allow_unattributed_remote_parent: bool = False
+    ) -> tuple[int, str]:
+        """``export_span_checked`` that also returns ``partial_success.error_message``."""
+        body = encode_trace_export(
+            [span], allow_unattributed_remote_parent=allow_unattributed_remote_parent
+        )
+        return rejection_of(self._post("/v1/traces", body))
 
     def export_completeness(self, signal) -> None:
         """Export one producer completeness signal."""
@@ -129,7 +142,12 @@ class ExportOptions:
         max_attempts: Attempts per Event (the first included) before its slot is FAILED.
             Only a transport error (``httpx.TransportError``: connect, timeout, reset) is
             retried; a refused span, an HTTP error status or a rejection is final because a
-            retry would fail the same way. Default 3.
+            retry would fail the same way. DUPLICATE EVENT ID POLICY: when Sentinel refuses a
+            second delivery of an Event id it holds (``evidence_conflict`` /
+            ``identity_conflict``), ``on_error`` receives ``DuplicateEventId`` (reason
+            ``"duplicate-event-id"``), the slot stays FAILED, ``complete_through`` never
+            passes it (missing evidence never looks complete) and nothing is retried; any
+            other rejection (``slot_conflict``) also stays FAILED. Default 3.
         backoff_seconds: Wait before attempt ``n + 1`` is ``backoff_seconds * n``.
             Default 0.5.
         failed_retry_interval_seconds: A span whose slot ended FAILED on a transport error is
@@ -381,7 +399,7 @@ class OtlpSpanProcessor(SpanProcessor):
                 self._sequence.mark_filtered(slot, dropped)
             raise _Filtered()
         try:
-            rejected = self._client.export_span_checked(
+            rejected, message = self._client.export_span_outcome(
                 span, allow_unattributed_remote_parent=allow
             )
         except UndecodableResponse as undecodable:
@@ -392,6 +410,9 @@ class OtlpSpanProcessor(SpanProcessor):
             raise _Final(refused_export) from refused_export
         except SpanRejected as refused_span:
             raise _Final(refused_span) from refused_span
+        if rejected and DuplicateEventId.refused_by(message):
+            # Deterministic refusal: not retried, and the slot stays FAILED (_Final marks it).
+            raise _Final(DuplicateEventId(message))
         if rejected:
             raise _Final(RuntimeError(f"Sentinel rejected {rejected} span(s) of a trace export"))
         self._mark(slot, exported=True)

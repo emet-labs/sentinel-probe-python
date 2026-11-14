@@ -28,7 +28,7 @@ from sentinel_probe_sdk import (
 from sentinel_probe_sdk.emission.otel_bridge import Options, new_probe_tracer
 from sentinel_probe_sdk.emission.sequence import SequenceAllocator, Slot
 from sentinel_probe_sdk.emission.span_to_event import SpanRejected, contract_attributes
-from sentinel_probe_sdk.otlp.errors import ExportError
+from sentinel_probe_sdk.otlp.errors import DuplicateEventId, ExportError
 from sentinel_probe_sdk.otlp.export import OtlpClient, OtlpSpanProcessor, RateLimitedLog
 
 E = 1_794_000_000_000
@@ -341,6 +341,47 @@ def test_an_http_error_status_is_not_retried():
     assert len(fake.requests) == 1
     assert isinstance(errors[0], ExportError) and "bad span" in str(errors[0])
     assert allocator.declaration().complete_through == 0
+    tracer.provider.shutdown()
+
+
+def _refusal(message: str) -> bytes:
+    response = trace_service_pb2.ExportTraceServiceResponse()
+    response.partial_success.rejected_spans = 1
+    response.partial_success.error_message = message
+    return response.SerializeToString()
+
+
+@pytest.mark.parametrize("kind", ["evidence_conflict", "identity_conflict"])
+def test_a_refused_duplicate_event_id_keeps_the_slot_failed_and_is_not_retried(kind):
+    refusal = (200, _refusal(f"append_events conflicted: {kind}"))
+    fake = Sentinel(200, refusal, 200)
+    allocator = SequenceAllocator(now_unix_ns=clock)
+    tracer, errors = make(fake, allocator, backoff_seconds=0, failed_retry_interval_seconds=0.05)
+    end(tracer, event_id="charge-1")
+    assert tracer.provider.force_flush(10_000)
+    end(tracer, event_id="charge-1")  # slot 2: the same Event id again, refused
+    end(tracer, event_id="charge-2")  # slot 3
+    assert tracer.provider.force_flush(10_000)
+    assert len(errors) == 1 and isinstance(errors[0], DuplicateEventId)
+    assert errors[0].reason == "duplicate-event-id"
+    declaration = allocator.declaration()
+    # Slots 1 and 3 exported, slot 2 FAILED: complete_through stops at 1.
+    assert (declaration.last_emitted, declaration.complete_through) == (3, 1)
+    time.sleep(0.3)  # longer than the failed-retry interval: no retry loop for the refusal
+    assert len(fake.requests) == 3
+    assert allocator.declaration().complete_through == 1
+    tracer.provider.shutdown()
+
+
+def test_slot_conflict_also_stays_failed_as_a_plain_rejection():
+    fake = Sentinel((200, _refusal("append_events conflicted: slot_conflict")))
+    allocator = SequenceAllocator(now_unix_ns=clock)
+    tracer, errors = make(fake, allocator, backoff_seconds=0, failed_retry_interval_seconds=0)
+    end(tracer)
+    assert tracer.provider.force_flush(10_000)
+    assert len(errors) == 1 and not isinstance(errors[0], DuplicateEventId)
+    assert allocator.declaration().complete_through == 0
+    assert len(fake.requests) == 1
     tracer.provider.shutdown()
 
 

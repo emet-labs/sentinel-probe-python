@@ -11,7 +11,12 @@ class UndecodableResponse(ValueError):
 
 
 def rejected_spans(body: bytes) -> int:
-    """Return ``ExportTraceServiceResponse.partial_success.rejected_spans``.
+    """Return ``ExportTraceServiceResponse.partial_success.rejected_spans`` (see ``rejection_of``)."""
+    return rejection_of(body)[0]
+
+
+def rejection_of(body: bytes) -> tuple[int, str]:
+    """Return ``(rejected_spans, error_message)`` of ``ExportTraceServiceResponse.partial_success``.
 
     An empty body, or one without ``partial_success``, rejects nothing. Sentinel
     counts conflicts, admission refusals and Events above a closed boundary as
@@ -29,4 +34,4 @@ def rejected_spans(body: bytes) -> int:
     rejected = response.partial_success.rejected_spans
     if rejected < 0:
         raise UndecodableResponse(f"negative rejected_spans {rejected}")
-    return rejected
+    return rejected, response.partial_success.error_message
