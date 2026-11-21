@@ -39,7 +39,7 @@ class DeclarationSource(Protocol):
 
     def declaration(self) -> SequenceDeclaration: ...
 
-    def declare(self) -> SequenceDeclaration: ...
+    def declare(self, sealed_at_ns: Optional[int] = None) -> SequenceDeclaration: ...
 
 
 class HeartbeatError(Exception):
@@ -73,8 +73,15 @@ def build_completeness_signal(
     activity: str,
     reported_at_ns: int,
     activity_since_ns: int,
+    predecessor_epoch: Optional[int] = None,
+    sealed_at_ns: Optional[int] = None,
+    superseded: Optional[bool] = None,
+    attempted: Optional[int] = None,
 ):
     """Build a ``ProducerCompletenessSignal``.
+
+    The epoch-chain fields 8-11 stay unset when ``None``: an unset ``attempted``
+    is a legacy row, never zero.
 
     ``last_emitted``, ``complete_through`` and ``acknowledged_filter_epoch`` are
     present even when zero; both times are in the ``unix`` clock domain with zero
@@ -94,6 +101,14 @@ def build_completeness_signal(
         else "SOURCE_ACTIVITY_STATE_ACTIVE"
     )
     signal.activity_since.CopyFrom(_unix_time(activity_since_ns))
+    if predecessor_epoch is not None:
+        signal.predecessor_epoch = predecessor_epoch
+    if sealed_at_ns is not None:
+        signal.sealed_at.CopyFrom(_unix_time(sealed_at_ns))
+    if superseded is not None:
+        signal.superseded = superseded
+    if attempted is not None:
+        signal.attempted = attempted
     return signal
 
 
@@ -228,14 +243,15 @@ class CompletenessHeartbeat:
         with self._lock:
             if self._stopped:
                 return []
-            declared = self._source.declare()
             ack = self._acknowledged()
             now = max(self._now(), self._last_reported_at, self._activity_since)
             self._last_reported_at = now
+            # The report instant is the sealing instant (C2, C7): same clock, same step.
+            declared = self._source.declare(now)
             if self._idle and self._idle_mark != (declared.epoch, declared.last_emitted):
                 self._idle = False
                 self._activity_since = now
-            plan: List[EpochDeclaration] = []
+            plan: List[Tuple[EpochDeclaration, bool]] = []
             previous = declared.previous
             accepted_current = (
                 self._last_accepted is not None and self._last_accepted[0] == declared.epoch
@@ -247,11 +263,11 @@ class CompletenessHeartbeat:
                 != (previous.epoch, previous.last_emitted, previous.complete_through, ack)
                 and ack >= self._ack_floor.get(previous.epoch, 0)
             ):
-                plan.append(previous)
+                plan.append((previous, True))
             regressed = ack < self._ack_floor.get(declared.epoch, 0)
             if not regressed:
-                plan.append(declared.current())
-            signals = [self._signal(epoch, ack, now) for epoch in plan]
+                plan.append((declared.current(), False))
+            signals = [self._signal(epoch, sup, ack, now) for epoch, sup in plan]
             floor = self._ack_floor.get(declared.epoch, 0)
 
         if regressed:
@@ -263,7 +279,7 @@ class CompletenessHeartbeat:
                 )
             )
         reports: List[CompletenessReport] = []
-        for epoch, signal in zip(plan, signals):
+        for (epoch, _superseded), signal in zip(plan, signals):
             with self._lock:
                 if self._stopped:
                     break
@@ -315,7 +331,7 @@ class CompletenessHeartbeat:
         value = self._filter_epoch()
         return 0 if value is None else value
 
-    def _signal(self, declared: EpochDeclaration, ack: int, now: int):
+    def _signal(self, declared: EpochDeclaration, superseded: bool, ack: int, now: int):
         return build_completeness_signal(
             sequence_epoch=declared.epoch,
             last_emitted=declared.last_emitted,
@@ -324,6 +340,11 @@ class CompletenessHeartbeat:
             activity=IDLE if self._idle else ACTIVE,
             reported_at_ns=now,
             activity_since_ns=self._activity_since,
+            predecessor_epoch=declared.predecessor_epoch,
+            sealed_at_ns=declared.sealed_at_ns,
+            # Only a re-declaration of an epoch already rolled past; never False.
+            superseded=True if superseded else None,
+            attempted=declared.attempted,
         )
 
     def declare_idle(self) -> None:

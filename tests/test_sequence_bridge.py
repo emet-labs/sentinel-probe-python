@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from sentinel_probe_sdk.emission.otel_bridge import Options, new_probe_tracer
-from sentinel_probe_sdk.emission.sequence import SequenceAllocator, Slot
+from sentinel_probe_sdk.emission.sequence import SequenceAllocator, SequenceError, Slot
 from sentinel_probe_sdk.emission.span_to_event import SpanRejected, contract_attributes
 from sentinel_probe_sdk.otlp.errors import ExportError
 from sentinel_probe_sdk.otlp.export import ExportOptions
@@ -168,6 +168,43 @@ def test_a_client_side_refusal_marks_failed_and_posts_nothing():
     assert allocator.declaration().complete_through == 0
     allocator.mark_exported(Slot(E, 1))
     assert allocator.declaration().complete_through == 1
+
+
+def test_a_hook_entry_that_fails_after_the_attempt_is_still_counted():
+    client, _ = sentinel([(200, "")])
+
+    class Failing(SequenceAllocator):
+        def allocate(self):
+            raise SequenceError("sequence-overflow", "allocation failed")
+
+    allocator = Failing(now_unix_ns=clock)
+    tracer = tracer_for(client, allocator)
+    with pytest.raises(SequenceError):
+        tracer.emit(
+            "sagashop.payment.charge.completed",
+            event_id="charge-1",
+            schema_version="sagashop-contract-v1",
+            acknowledged_filter_epoch=0,
+            start_time_unix_nano=_START,
+        )
+    declared = allocator.declaration()
+    assert declared.attempted == 1 and declared.last_emitted == 0
+
+
+def test_a_span_that_carries_its_own_slot_counts_no_attempt():
+    client, _ = sentinel([(200, "")])
+    allocator = SequenceAllocator(now_unix_ns=clock)
+    tracer = tracer_for(client, allocator)
+    reserved = allocator.allocate()
+    start(
+        tracer,
+        "charge-1",
+        {
+            "sentinel.sequence.epoch": reserved.epoch,
+            "sentinel.sequence.number": reserved.number,
+        },
+    ).end(end_time=_START + 1)
+    assert allocator.declaration().attempted == 0
 
 
 def test_emit_allocates_when_both_sequence_fields_are_omitted():

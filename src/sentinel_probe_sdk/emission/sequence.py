@@ -10,11 +10,21 @@ over EXPORTED slots, and an IN_FLIGHT, FAILED or FILTERED slot blocks it. A slot
 the Event Filter dropped is FILTERED and does not advance ``complete_through``
 until #542; its range is kept in ``filtered``.
 
-A declared close (``complete_through == last_emitted``) seals the epoch:
+A declared close (``complete_through == last_emitted`` and, since the C2 amendment of
+2026-11-15, ``attempted == last_emitted``) seals the epoch:
 Sentinel refuses an epoch that advances after its close. The next allocation
 therefore opens ``max(epoch + 1, clock Unix ms)``. The roll is lazy, so an idle
 source keeps its closed epoch until it emits again. One lock guards all state,
 so an allocation and a ``declare()`` cannot interleave.
+
+Epoch chain (ADR-0024 amendment, ``formal/wire-spec.md`` section 5). Every hook
+entry calls ``note_attempt()`` first: it rolls a sealed epoch exactly as
+``allocate()`` would, then counts the attempt in the current epoch, before any
+slot exists, so an attempt whose ``allocate()`` never happens is still visible
+as ``attempted > last_emitted`` (C1). The declaration that first closes an epoch
+stamps ``sealed_at`` in the same critical section (C2); a roll links the new
+epoch to its predecessor and keeps the closing declaration (C3). ``attempted``
+is never persisted (C4). One allocator per source identity (C6).
 """
 
 from __future__ import annotations
@@ -69,6 +79,12 @@ class EpochDeclaration:
     epoch: int
     last_emitted: int
     complete_through: int
+    #: The epoch this one followed, when known. ``None`` means unknown.
+    predecessor_epoch: Optional[int] = None
+    #: Producer Unix nanoseconds of the first closing declaration; ``None`` while open.
+    sealed_at_ns: Optional[int] = None
+    #: Hook entries counted before slot allocation. ``None`` on a legacy source.
+    attempted: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -80,9 +96,19 @@ class SequenceDeclaration:
     complete_through: int
     filtered: Tuple[FilteredRange, ...]
     previous: Optional[EpochDeclaration]
+    predecessor_epoch: Optional[int] = None
+    sealed_at_ns: Optional[int] = None
+    attempted: Optional[int] = None
 
     def current(self) -> EpochDeclaration:
-        return EpochDeclaration(self.epoch, self.last_emitted, self.complete_through)
+        return EpochDeclaration(
+            self.epoch,
+            self.last_emitted,
+            self.complete_through,
+            self.predecessor_epoch,
+            self.sealed_at_ns,
+            self.attempted,
+        )
 
 
 class SequenceAllocator:
@@ -126,19 +152,47 @@ class SequenceAllocator:
         self._states: Dict[int, str] = {}
         self._filtered: Dict[int, int] = {}
         self._previous: Optional[EpochDeclaration] = None
+        self._attempted = 0
+        self._sealed_at: Optional[int] = None
+        self._predecessor: Optional[int] = previous_epoch
+
+    def _roll_if_sealed(self) -> None:
+        # Called with the lock held. Nothing changes if the successor cannot be formed.
+        if not self._sealed:
+            return
+        rolled = _checked(max(_successor(self._epoch), self._clock_ms()), "epoch")
+        self._previous = EpochDeclaration(
+            self._epoch,
+            self._last,
+            self._complete_through,
+            self._predecessor,
+            self._sealed_at,
+            self._attempted,
+        )
+        self._predecessor = self._epoch
+        self._epoch = rolled
+        self._last = 0
+        self._complete_through = 0
+        self._attempted = 0
+        self._sealed_at = None
+        self._states = {}
+        self._filtered = {}
+        self._sealed = False
+
+    def note_attempt(self) -> None:
+        """Count one hook entry. Call first on every hook entry, before filtering,
+        serialization or ``allocate()``. Rolls a sealed epoch as ``allocate()`` would."""
+        with self._lock:
+            self._roll_if_sealed()
+            self._attempted += 1
 
     def allocate(self) -> Slot:
-        """Allocate the next slot, first opening a new epoch if the current one is sealed."""
+        """Allocate the next slot, first opening a new epoch if the current one is sealed.
+
+        Never counts an attempt: ``note_attempt()`` does, once per hook entry.
+        """
         with self._lock:
-            if self._sealed:
-                rolled = max(_successor(self._epoch), self._clock_ms())
-                self._previous = EpochDeclaration(self._epoch, self._last, self._complete_through)
-                self._epoch = _checked(rolled, "epoch")
-                self._last = 0
-                self._complete_through = 0
-                self._states = {}
-                self._filtered = {}
-                self._sealed = False
+            self._roll_if_sealed()
             if self._last >= SEQUENCE_MAX:
                 raise SequenceError(
                     SEQUENCE_OVERFLOW, f"sequence numbers in epoch {self._epoch} are exhausted"
@@ -182,13 +236,21 @@ class SequenceAllocator:
         with self._lock:
             return self._declaration()
 
-    def declare(self) -> SequenceDeclaration:
-        """Snapshot for a completeness signal; seals the epoch when it is a close."""
+    def declare(self, sealed_at_ns: Optional[int] = None) -> SequenceDeclaration:
+        """Snapshot for a completeness signal; seals the epoch when it is a close.
+
+        ``sealed_at_ns`` is the producer clock reading the caller's row carries as
+        ``producer_reported_at``; it defaults to the allocator's clock. Only the first
+        sealing declaration records it, and it never moves.
+        """
         with self._lock:
-            declared = self._declaration()
-            if self._complete_through == self._last:
+            # C2 (amended): seal only when attempted == last_emitted (no hook entry is
+            # between note_attempt() and allocate()).
+            if self._complete_through == self._last and self._attempted <= self._last:
                 self._sealed = True
-            return declared
+                if self._sealed_at is None:
+                    self._sealed_at = self._now() if sealed_at_ns is None else sealed_at_ns
+            return self._declaration()
 
     def _pending(self, slot: Slot) -> Optional[str]:
         if (
@@ -206,6 +268,9 @@ class SequenceAllocator:
             complete_through=self._complete_through,
             filtered=_ranges(self._filtered),
             previous=self._previous,
+            predecessor_epoch=self._predecessor,
+            sealed_at_ns=self._sealed_at,
+            attempted=self._attempted,
         )
 
     def _clock_ms(self) -> int:

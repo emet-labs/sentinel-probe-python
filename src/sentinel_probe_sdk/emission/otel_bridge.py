@@ -100,6 +100,8 @@ class ProbeTracer:
         if sequence_epoch is None and sequence_number is None:
             if self.sequence is None:
                 raise ValueError("sequence_epoch and sequence_number need a configured sequence")
+            # C1: first call of the hook entry, before any slot exists.
+            self.sequence.note_attempt()
             slot = self.sequence.allocate()
             sequence_epoch, sequence_number = slot.epoch, slot.number
         elif sequence_epoch is None or sequence_number is None:

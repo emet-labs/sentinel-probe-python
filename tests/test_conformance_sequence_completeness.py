@@ -105,6 +105,25 @@ def _expect_signal(label, sent, expected):
         assert time.clock_domain_id == "unix", label
         assert time.uncertainty_nanoseconds == 0, label
         assert to_big_int(time.nanoseconds) == int(nanos), label
+    # Epoch-chain fields 8-11: asserted only when a vector lists them.
+    if "attempted" in expected:
+        assert decoded.HasField("attempted"), label
+        assert decoded.attempted == int(expected["attempted"]), label
+    if "predecessor_epoch" in expected:
+        if expected["predecessor_epoch"] is None:
+            assert not decoded.HasField("predecessor_epoch"), label
+        else:
+            assert decoded.predecessor_epoch == int(expected["predecessor_epoch"]), label
+    if "sealed_at_ns" in expected:
+        if expected["sealed_at_ns"] is None:
+            assert not decoded.HasField("sealed_at"), label
+        else:
+            assert decoded.sealed_at.clock_domain_id == "unix", label
+            assert decoded.sealed_at.uncertainty_nanoseconds == 0, label
+            assert to_big_int(decoded.sealed_at.nanoseconds) == int(expected["sealed_at_ns"]), label
+    if "superseded" in expected:
+        # `false` means absent: the SDK never sends an explicit false.
+        assert decoded.HasField("superseded") == expected["superseded"], label
 
 
 @pytest.mark.parametrize("case", SCENARIOS, ids=[case["id"] for case in SCENARIOS])
@@ -144,13 +163,19 @@ def test_scenario(case):
     for index, step in enumerate(case["steps"]):
         label = f"{case['id']} step {index} ({step['op']})"
         op = step["op"]
-        if op == "allocate":
+        if op == "allocate_pending":
+            # The allocate half of a hook entry an earlier `attempt` step already counted.
+            expected = Slot(int(step["expect"]["epoch"]), int(step["expect"]["number"]))
+            assert allocator.allocate() == expected, label
+        elif op == "allocate":
             if "expect_error" in step:
                 with pytest.raises(SequenceError) as error:
+                    allocator.note_attempt()
                     allocator.allocate()
                 assert error.value.code == step["expect_error"], label
             else:
                 expected = Slot(int(step["expect"]["epoch"]), int(step["expect"]["number"]))
+                allocator.note_attempt()  # one hook entry: the attempt first (C1), then the slot
                 assert allocator.allocate() == expected, label
         elif op in ("export_ok", "export_fail", "filter_drop"):
             slot = Slot(int(step["epoch"]), int(step["number"]))
@@ -164,6 +189,8 @@ def test_scenario(case):
             filter_epoch["value"] = _optional(step["epoch"])
         elif op == "clock":
             clock["ms"] = int(step["unix_ms"])
+        elif op == "attempt":
+            allocator.note_attempt()  # a hook entry that fails before allocation
         elif op == "idle":
             heartbeat.declare_idle()
         elif op == "active":

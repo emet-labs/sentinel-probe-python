@@ -339,6 +339,10 @@ class OtlpSpanProcessor(SpanProcessor):
             attributes = span.attributes or {}
             if _SEQUENCE_EPOCH in attributes and _SEQUENCE_NUMBER in attributes:
                 return
+            # C1 limit: a span the sampler drops never reaches on_start (OTel creates a
+            # non-recording span), so its attempt is invisible here; keep the sampler always-on.
+            # C1: first call of the hook entry, before any slot exists.
+            self._sequence.note_attempt()
             slot = self._sequence.allocate()
             span.set_attribute(_SEQUENCE_EPOCH, slot.epoch)
             span.set_attribute(_SEQUENCE_NUMBER, slot.number)

@@ -10,7 +10,6 @@ from sentinel_probe_sdk.emission.sequence import (
     EPOCH_NOT_GREATER,
     SEQUENCE_MAX,
     SEQUENCE_OVERFLOW,
-    EpochDeclaration,
     FilteredRange,
     SequenceAllocator,
     SequenceError,
@@ -97,10 +96,11 @@ def test_declare_seals_and_the_next_allocation_rolls():
     assert allocator.allocate() == Slot(E, 2)
     allocator.mark_exported(Slot(E, 2))
     declared = allocator.declare()
-    assert (declared.last_emitted, declared.complete_through, declared.previous) == (2, 2, None)
+    assert (declared.last_emitted, declared.complete_through, declared.previous) == (2, 2, None)  # noqa: E501
     assert allocator.epoch() == E  # lazy
     assert allocator.allocate() == Slot(E + 1, 1)
-    assert allocator.declaration().previous == EpochDeclaration(E, 2, 2)
+    previous = allocator.declaration().previous
+    assert (previous.epoch, previous.last_emitted, previous.complete_through) == (E, 2, 2)
     clock.ms = E + 60_000
     allocator.mark_exported(Slot(E + 1, 1))
     allocator.declare()

@@ -369,6 +369,22 @@ def test_otlp_signal_vectors_decode_events_and_messages():
                 common_pb2.SourceActivityState.Name(signal.activity)
                 == _ACTIVITIES[want["activity"]]
             )
+            # A key the case omits must be absent from the wire (the legacy encoding).
+            for key, field in (
+                ("predecessor_epoch", "predecessor_epoch"),
+                ("attempted", "attempted"),
+                ("superseded", "superseded"),
+                ("sealed_at_ns", "sealed_at"),
+            ):
+                assert signal.HasField(field) == (key in want), (case["id"], key)
+            if "predecessor_epoch" in want:
+                assert signal.predecessor_epoch == int(want["predecessor_epoch"])
+            if "attempted" in want:
+                assert signal.attempted == int(want["attempted"])
+            if "superseded" in want:
+                assert signal.superseded is want["superseded"]
+            if "sealed_at_ns" in want:
+                assert to_big_int(signal.sealed_at.nanoseconds) == int(want["sealed_at_ns"])
             continue
         decoded = decode_return_logs(body)
         assert len(decoded) == 1, case["id"]
