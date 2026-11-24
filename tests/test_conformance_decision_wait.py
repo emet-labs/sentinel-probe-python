@@ -113,7 +113,7 @@ def _harness(vector):
     for step in vector["before_ask"]:
         assert step == "deliver"
         receiver.accept(answer)
-    probe = ProbeClient(Config(source_handle="fixture-source"), None, log_receiver=receiver)
+    probe = ProbeClient(Config(source_handle="fixture-source"), log_receiver=receiver)
     return receiver, clock, probe.decide_func()
 
 

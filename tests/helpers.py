@@ -18,8 +18,8 @@ class MockDecider:
     Supports a canned response, a scripted sequence whose last element repeats, or a
     forced error, while recording every request and the call count.
 
-    Deliberately not an HTTP server: the gate calls the dependency function directly, and
-    ``test_connect_loopback`` covers the real wire separately.
+    Deliberately not an HTTP server: the gate calls the dependency function directly. The
+    live dependency waits on the OTLP log receiver (``test_otlp_receiver``).
     """
 
     def __init__(

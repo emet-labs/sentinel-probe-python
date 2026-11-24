@@ -32,15 +32,6 @@ _PERMIT = decision_pb2.DecisionAction.Value("DECISION_ACTION_PERMIT")
 _UNSPECIFIED = decision_pb2.DecisionAction.Value("DECISION_ACTION_UNSPECIFIED")
 
 
-class _Dial:
-    def __init__(self):
-        self.calls = 0
-
-    def decide(self, request):
-        self.calls += 1
-        raise AssertionError("Decide was dialed")
-
-
 def _log(payload_type, body, request_id=None):
     attributes = [
         otel_common.KeyValue(
@@ -71,18 +62,15 @@ def _decision(request_id, action):
 
 
 def test_live_decide_does_not_dial():
-    dial = _Dial()
-    client = ProbeClient(Config(source_handle="gateway.tool-calls"), dial)
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"))
     response, err = client.decide_func()(decision_pb2.DecideRequest(request_id="req-1"))
     assert response is None
     assert isinstance(err, DecideNotDialed)
-    assert dial.calls == 0
 
 
 def test_gate_reads_a_decide_response_from_the_receiver():
     receiver = LogReceiver()
-    dial = _Dial()
-    client = ProbeClient(Config(source_handle="gateway.tool-calls"), dial, log_receiver=receiver)
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"), log_receiver=receiver)
     receiver.accept(_decision("req-1", _PERMIT))
     outcome = gate(
         _make_event(TEST_KIND),
@@ -96,13 +84,12 @@ def test_gate_reads_a_decide_response_from_the_receiver():
         TEST_OPTIONS,
     )
     assert outcome.kind == GateOutcomeKind.PERMIT
-    assert dial.calls == 0
     receiver.close()
 
 
 def test_unspecified_decision_action_is_an_error():
     receiver = LogReceiver()
-    client = ProbeClient(Config(source_handle="gateway.tool-calls"), _Dial(), log_receiver=receiver)
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"), log_receiver=receiver)
     with pytest.raises(UnspecifiedDecisionAction):
         receiver.accept(_decision("req-1", _UNSPECIFIED))
     outcome = gate(
@@ -136,7 +123,7 @@ def test_wait_uses_the_budget_and_does_not_permit():
 
 def test_event_filter_updates_the_client():
     receiver = LogReceiver()
-    client = ProbeClient(Config(source_handle="sagashop-order"), _Dial(), log_receiver=receiver)
+    client = ProbeClient(Config(source_handle="sagashop-order"), log_receiver=receiver)
     event_filter = filter_pb2.EventFilter()
     event_filter.epoch = 9
     receiver.accept(_log("sentinel.model.v1.EventFilter", event_filter.SerializeToString()))
@@ -219,7 +206,7 @@ def test_decide_func_returns_an_answer_that_arrives_after_the_ask():
     clock = _ScriptedClock([0, 1_000_000, 1_000_000], on_read=deliver)
     receiver = LogReceiver(now_ns=clock)
     holder["receiver"] = receiver
-    client = ProbeClient(Config(source_handle="gateway.tool-calls"), _Dial(), log_receiver=receiver)
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"), log_receiver=receiver)
     request = decision_pb2.DecideRequest(
         request_id="req-late", remaining_transport_budget_nanoseconds=40_000_000
     )
@@ -234,7 +221,7 @@ def test_decide_func_fails_when_the_budget_expires():
     # Still waiting at budget - 1 (a 1 ns slice), expired at the budget.
     clock = _ScriptedClock([0, 39_999_999, 39_999_999, 40_000_000])
     receiver = LogReceiver(now_ns=clock)
-    client = ProbeClient(Config(source_handle="gateway.tool-calls"), _Dial(), log_receiver=receiver)
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"), log_receiver=receiver)
     request = decision_pb2.DecideRequest(
         request_id="req-expired", remaining_transport_budget_nanoseconds=40_000_000
     )
@@ -248,7 +235,7 @@ def test_decide_func_fails_when_the_budget_expires():
 def test_zero_and_absent_budgets_do_not_wait_or_read_the_clock():
     clock = _ScriptedClock([])
     receiver = LogReceiver(now_ns=clock)
-    client = ProbeClient(Config(source_handle="gateway.tool-calls"), _Dial(), log_receiver=receiver)
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"), log_receiver=receiver)
     for request in (
         decision_pb2.DecideRequest(request_id="req-none"),
         decision_pb2.DecideRequest(request_id="req-zero", remaining_transport_budget_nanoseconds=0),
@@ -262,7 +249,7 @@ def test_zero_and_absent_budgets_do_not_wait_or_read_the_clock():
 
 def test_a_pushed_filter_with_an_older_epoch_does_not_downgrade_the_client():
     receiver = LogReceiver()
-    client = ProbeClient(Config(source_handle="sagashop-order"), _Dial(), log_receiver=receiver)
+    client = ProbeClient(Config(source_handle="sagashop-order"), log_receiver=receiver)
     for epoch in (9, 3):
         event_filter = filter_pb2.EventFilter()
         event_filter.epoch = epoch

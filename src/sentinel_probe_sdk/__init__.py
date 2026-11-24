@@ -16,7 +16,6 @@ mechanism for installed use.
 
 from sentinel_probe_sdk.client.filter_store import FilterStore
 from sentinel_probe_sdk.client.probe_client import Config, ProbeClient
-from sentinel_probe_sdk.client.transport import SentinelClient, TransportOptions
 from sentinel_probe_sdk.config.source_tier import (
     SourceEntry,
     SourceTierConfig,
@@ -123,7 +122,6 @@ __all__ = [
     "PARENT_EVENT_ID_HEADER",
     "ProbeClient",
     "ProbeTracer",
-    "SentinelClient",
     "SequenceAllocator",
     "SequenceDeclaration",
     "SequenceError",
@@ -135,7 +133,6 @@ __all__ = [
     "SpanToEvent",
     "TierAnchor",
     "TierContributing",
-    "TransportOptions",
     "UndecodableResponse",
     "apply_filter",
     "build_completeness_signal",

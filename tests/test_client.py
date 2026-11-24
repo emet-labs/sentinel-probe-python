@@ -3,14 +3,12 @@
 from sentinel.model.v1 import event_pb2, filter_pb2
 
 from sentinel_probe_sdk.client.probe_client import Config, ProbeClient
-from sentinel_probe_sdk.client.transport import SentinelClient, TransportOptions
 
 TEST_BASE_URL = "http://sentinel.local:7070"
 
 
 def _new_test_client(config):
-    decider = SentinelClient(TransportOptions(base_url=TEST_BASE_URL))
-    return ProbeClient(config, decider)
+    return ProbeClient(config)
 
 
 def _make_filter(epoch):
@@ -127,18 +125,20 @@ def test_initial_filter_seeds_store():
     assert client.acknowledged_epoch() == 99
 
 
-def test_exposes_decider_and_source_handle():
-    decider = SentinelClient(TransportOptions(base_url=TEST_BASE_URL))
-    client = ProbeClient(Config(source_handle="gateway.tool-calls"), decider)
-    assert client.decider() is decider
+def test_exposes_source_handle():
+    client = ProbeClient(Config(source_handle="gateway.tool-calls"))
     assert client.source_handle() == "gateway.tool-calls"
 
 
 def test_decide_func_returns_callable():
-    decider = SentinelClient(TransportOptions(base_url=TEST_BASE_URL))
-    probe = ProbeClient(Config(source_handle="gateway.tool-calls"), decider)
+    probe = ProbeClient(Config(source_handle="gateway.tool-calls"))
     assert probe.decide_func() is not None
 
 
-def test_new_sentinel_client_defaults_http_client():
-    assert SentinelClient(TransportOptions(base_url=TEST_BASE_URL)) is not None
+def test_positional_decider_is_refused():
+    # The retired decider argument must not be silently bound as the log receiver.
+    try:
+        ProbeClient(Config(source_handle="gateway.tool-calls"), object())
+    except TypeError:
+        return
+    raise AssertionError("a positional second argument must raise TypeError")

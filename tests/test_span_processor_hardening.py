@@ -634,7 +634,7 @@ def test_the_receiver_refuses_a_bad_port():
 def test_the_probe_client_exposes_its_filter_store_for_the_exporter():
     from sentinel_probe_sdk import Config, ProbeClient
 
-    client = ProbeClient(Config(source_handle="h"), None)
+    client = ProbeClient(Config(source_handle="h"))
     assert client.filter_store.get() is None
     client.set_filter(event_filter("x"))
     assert client.filter_store.get() is not None

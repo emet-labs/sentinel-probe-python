@@ -1,5 +1,5 @@
 """test_mock_decide — mirrors sdk/go/enforcement/mockdecide_test.go (implicitly tested
-through the gate and connect_loopback tests, but this file pins the mock's own contract).
+through the gate tests, but this file pins the mock's own contract).
 """
 
 from helpers import MockDecider, make_response

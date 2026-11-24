@@ -124,7 +124,7 @@ class Deps:
     testable without a network or a clock.
 
     Attributes:
-        decide: Performs the ask. In production this wraps ``SentinelClient.decide``; in
+        decide: Performs the ask. In production this is ``ProbeClient.decide_func()``; in
             tests it is a stub. Signature: ``(request) -> (response, error)``.
         now_monotonic_ns: Reads the host's monotonic clock. Required whenever
             ``deadline_ns`` is set.
@@ -320,16 +320,13 @@ def _describe_error(err) -> str:
     """Render a transport failure for the audit record.
 
     An unspecified decision action is an error and takes the fail mode, as does a
-    budget timeout. A Connect error is distinguished from a generic transport error.
-    Every error class still routes into the fail mode.
+    budget timeout. A timeout or cancellation is distinguished from a generic transport
+    error. Every error class still routes into the fail mode.
     """
-    from sentinel_probe_sdk.client.transport import ConnectError
     from sentinel_probe_sdk.otlp.errors import UnspecifiedDecisionAction
 
     if isinstance(err, UnspecifiedDecisionAction):
         return "unspecified-action"
-    if isinstance(err, ConnectError):
-        return f"connect-{err.code}: {err.message}"
     # Python has no built-in context.DeadlineExceeded / context.Canceled; classify by
     # exception type name for parity with the Go reference.
     name = type(err).__name__

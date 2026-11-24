@@ -8,12 +8,9 @@ Safe for concurrent use: all mutable state lives behind FilterStore's lock.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import Callable, Optional
 
 from sentinel_probe_sdk.client.filter_store import FilterStore
-
-if TYPE_CHECKING:
-    pass
 
 
 @dataclass
@@ -24,10 +21,9 @@ class Config:
 
     Attributes:
         source_handle: The Probe's source_handle, used in ``DecideRequest.source_handle``.
-        sentinel_base_url: The Sentinel decision endpoint base URL. The SDK never reads it
-            — the decider passed to ``ProbeClient`` is what carries requests, and it already
-            holds its own base URL. The field exists for parity with the reference's
-            ``ProbeClientConfig.sentinelBaseUrl``, which is equally inert there.
+        sentinel_base_url: The OTLP base URL the host passes to its exporter.
+            ``ProbeClient`` never dials it. The field exists for parity with the
+            reference's ``ProbeClientConfig.sentinelBaseUrl``.
         initial_filter: Optionally seeds the store before the first push, e.g. from a
             local cache.
     """
@@ -43,16 +39,16 @@ class ProbeClient:
     Safe for concurrent use: all mutable state lives behind ``FilterStore``.
     """
 
-    def __init__(self, config: Config, decider, log_receiver=None):
+    def __init__(self, config: Config, *, log_receiver=None):
         """Build a ProbeClient.
 
-        ``decider`` is kept for callers that still hold a client object. The live
-        ``decide_func`` does not call it. Pass ``log_receiver`` to wait for
-        DecideResponse on the OTLP log receiver; an EventFilter from that receiver
-        is installed with ``set_filter``.
+        Pass ``log_receiver`` to wait for DecideResponse on the OTLP log receiver;
+        an EventFilter from that receiver is installed with ``set_filter``. Without
+        one the client is detect-only: it holds Filters, and ``decide_func`` returns
+        an error so the gate applies its fail mode. ``log_receiver`` is
+        keyword-only, so a stale positional decider argument raises ``TypeError``.
         """
         self._config = config
-        self._decider = decider
         self._log_receiver = log_receiver
         self._store = FilterStore(config.initial_filter)
         if log_receiver is not None:
@@ -118,10 +114,6 @@ class ProbeClient:
         if remaining_budget_ns is not None:
             request.remaining_transport_budget_nanoseconds = remaining_budget_ns
         return request
-
-    def decider(self):
-        """Expose the decision client so the enforcement gate can call it."""
-        return self._decider
 
     def source_handle(self) -> str:
         """Return the configured source handle, which the enforcement gate stamps into
