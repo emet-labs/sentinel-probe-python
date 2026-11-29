@@ -2,7 +2,8 @@
 
 ``POST /v1/traces`` carries ended spans. ``POST /v1/logs`` carries one
 ``ProducerCompletenessSignal``. Both send ``Content-Type: application/x-protobuf``
-and ``x-sentinel-source-handle``. The Decide RPC is not called.
+and ``x-sentinel-source-handle``, plus ``Authorization: Bearer`` when the client
+holds a bearer token. The Decide RPC is not called.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from opentelemetry.sdk.trace import SpanProcessor
 from sentinel_probe_sdk.emission.span_to_event import SpanRejected, event_from_ended_span
 from sentinel_probe_sdk.filter.apply_filter import apply_filter
 from sentinel_probe_sdk.int128 import from_big_int
+from sentinel_probe_sdk.otlp.bearer import bearer_headers
 from sentinel_probe_sdk.otlp.errors import DuplicateEventId, ExportError
 from sentinel_probe_sdk.otlp.partial_success import (
     UndecodableResponse,
@@ -43,12 +45,23 @@ class OtlpClient:
     """Posts uncompressed OTLP/HTTP protobuf to one Sentinel base URL."""
 
     def __init__(
-        self, endpoint: str, source_handle: str, http_client: Optional[httpx.Client] = None
+        self,
+        endpoint: str,
+        source_handle: str,
+        http_client: Optional[httpx.Client] = None,
+        *,
+        bearer_token: Optional[str] = None,
     ):
+        """``bearer_token`` is the client credential this Probe presents as
+        ``Authorization: Bearer`` when Sentinel requires API authentication
+        (``SENTINEL_API_TOKENS_FILE``, #457). Omit it for a loopback Sentinel without a
+        token file. A blank or non-``b64token`` value raises ``ValueError`` here.
+        """
         if not endpoint:
             raise ValueError("OTLP endpoint is required")
         if not source_handle:
             raise ValueError("x-sentinel-source-handle is required")
+        self._authorization = bearer_headers(bearer_token)
         self._endpoint = endpoint.rstrip("/")
         self._source_handle = source_handle
         self._client = http_client if http_client is not None else httpx.Client()
@@ -104,6 +117,7 @@ class OtlpClient:
             self._endpoint + path,
             content=payload,
             headers={
+                **self._authorization,
                 "Content-Type": "application/x-protobuf",
                 "x-sentinel-source-handle": self._source_handle,
             },

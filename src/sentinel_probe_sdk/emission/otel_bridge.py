@@ -35,6 +35,11 @@ class Options:
         endpoint: Sentinel base URL. Empty means this client does not export.
         source_handle: Value of ``x-sentinel-source-handle``. Required when ``endpoint``
             is set.
+        bearer_token: Client credential this Probe presents as ``Authorization: Bearer``
+            when Sentinel requires API authentication (``SENTINEL_API_TOKENS_FILE``,
+            #457). Omit it for a loopback Sentinel without a token file. A blank or
+            non-``b64token`` value is refused at construction. Requires ``endpoint``;
+            never shown in ``repr``.
         http_client: Optional ``httpx.Client``. The caller keeps ownership of it.
         sequence: Optional ``SequenceAllocator`` for this source (#461). The exporter
             stamps each span's slot when it starts, unless the span carries both
@@ -54,6 +59,7 @@ class Options:
     http_client: Any = None
     sequence: Any = None
     export: Any = None
+    bearer_token: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -183,6 +189,8 @@ def new_probe_tracer(options: Options) -> ProbeTracer:
         kwargs["resource"] = _merge_service_name(options.service_name)
 
     otlp = None
+    if options.bearer_token is not None and not options.endpoint:
+        raise ValueError("bearer_token requires endpoint: no exporter would present it")
     if options.sequence is not None and not options.endpoint:
         raise ValueError("sequence requires endpoint: nothing would mark its slots")
     if options.endpoint:
@@ -190,7 +198,12 @@ def new_probe_tracer(options: Options) -> ProbeTracer:
             raise ValueError("source_handle is required when endpoint is set")
         from sentinel_probe_sdk.otlp.export import OtlpClient, OtlpSpanProcessor
 
-        otlp = OtlpClient(options.endpoint, options.source_handle, options.http_client)
+        otlp = OtlpClient(
+            options.endpoint,
+            options.source_handle,
+            options.http_client,
+            bearer_token=options.bearer_token,
+        )
         processors.append(OtlpSpanProcessor(otlp, options.sequence, options.export))
 
     provider = TracerProvider(**kwargs)

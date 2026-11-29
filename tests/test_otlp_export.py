@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 
 from sentinel_probe_sdk.emission.otel_bridge import Options, new_probe_tracer
@@ -145,3 +146,108 @@ def test_missing_link_event_id_is_not_exported():
     finally:
         tracer.provider.shutdown()
     assert captured == []
+
+
+# The bearer-token table every Probe SDK shares (#705).
+_REFUSED_BEARER_TOKENS = ["", "  ", "two words", "a=b", "===", "tok\r\nx-evil: 1"]
+
+
+def _export_span_and_completeness(bearer_token):
+    from sentinel_probe_sdk.otlp.export import producer_completeness_signal
+
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, content=b"")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    tracer = new_probe_tracer(
+        Options(
+            tracer_name="probe.test",
+            endpoint="http://127.0.0.1:9",
+            source_handle="sagashop-order",
+            http_client=client,
+            bearer_token=bearer_token,
+        )
+    )
+    try:
+        tracer.emit(
+            "sagashop.order.ship.requested",
+            event_id="01f0c0ffee-ship",
+            sequence_epoch=7,
+            sequence_number=2,
+            schema_version="sagashop-contract-v1",
+            acknowledged_filter_epoch=4,
+            start_time_unix_nano=_START,
+            end_time_unix_nano=_START + 5_000_000,
+        )
+    finally:
+        tracer.provider.shutdown()
+    tracer.otlp.export_completeness(
+        producer_completeness_signal(
+            sequence_epoch=7, reported_at_ns=_START, filter_epoch=4, last_emitted=2
+        )
+    )
+    return captured
+
+
+def test_no_bearer_token_sends_no_authorization():
+    captured = _export_span_and_completeness(None)
+    assert [request.url.path for request in captured] == ["/v1/traces", "/v1/logs"]
+    assert all("authorization" not in request.headers for request in captured)
+
+
+def test_bearer_token_reaches_traces_and_completeness():
+    captured = _export_span_and_completeness(" probe-token ")
+    assert [request.url.path for request in captured] == ["/v1/traces", "/v1/logs"]
+    for request in captured:
+        assert request.headers["authorization"] == "Bearer probe-token"
+        assert request.headers["x-sentinel-source-handle"] == "sagashop-order"
+
+
+def test_bearer_token_accepts_every_b64token_character():
+    from sentinel_probe_sdk.otlp.export import OtlpClient, producer_completeness_signal
+
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, content=b"")
+
+    client = OtlpClient(
+        "http://127.0.0.1:9",
+        "sagashop-order",
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        bearer_token="a-b.c_d~e+f/g==",
+    )
+    client.export_completeness(
+        producer_completeness_signal(sequence_epoch=7, reported_at_ns=_START, filter_epoch=4)
+    )
+    assert captured[0].headers["authorization"] == "Bearer a-b.c_d~e+f/g=="
+
+
+def test_invalid_bearer_tokens_are_refused_without_echoing_them():
+    from sentinel_probe_sdk.otlp.export import OtlpClient
+
+    for token in _REFUSED_BEARER_TOKENS:
+        with pytest.raises(ValueError) as direct:
+            OtlpClient("http://127.0.0.1:9", "sagashop-order", bearer_token=token)
+        with pytest.raises(ValueError) as tracer:
+            new_probe_tracer(
+                Options(
+                    tracer_name="probe.test",
+                    endpoint="http://127.0.0.1:9",
+                    source_handle="sagashop-order",
+                    bearer_token=token,
+                )
+            )
+        for raised in (direct, tracer):
+            message = str(raised.value)
+            assert message.startswith("bearer token must")
+            if token.strip():
+                assert token.strip() not in message
+
+
+def test_bearer_token_is_not_in_the_options_repr():
+    assert "probe-token" not in repr(Options(bearer_token="probe-token"))
