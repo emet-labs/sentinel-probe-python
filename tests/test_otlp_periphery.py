@@ -135,12 +135,8 @@ def _cover(base: str, http: httpx.Client):
 def _bootstrap(base: str, http: httpx.Client):
     response = http.post(
         base + "/v1/filters/bootstrap-cat1",
-        json={
-            "observed_at": {
-                "sentinel_clock_id": "sentinel",
-                "nanoseconds": _START,
-            }
-        },
+        # Sentinel assigns the publication instant (#457).
+        json={},
     )
     assert response.status_code == 200, response.text
     body = response.json()
