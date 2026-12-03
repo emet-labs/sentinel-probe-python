@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-03
+
+Pre-MVP milestone 1.
+
 ### Breaking
 
 - The Connect transport is removed (#462). Sentinel serves no `SentinelDecisionService.Decide`
