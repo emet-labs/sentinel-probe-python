@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `take_sealed_epoch` and `save_sealed_epoch` keep the sealed Sequence Epoch in a file across a
+  clean restart, so it needs no `rearm-activation` (EME-532).
+
 ### Breaking
 
 - `LogReceiver.wait_for_decision` can raise the new `LogReceiverClosed` (#536). A wait pending

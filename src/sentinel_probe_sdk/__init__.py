@@ -71,6 +71,7 @@ from sentinel_probe_sdk.int128 import (
     time_to_nanoseconds,
     to_big_int,
 )
+from sentinel_probe_sdk.otlp.epoch_state import save_sealed_epoch, take_sealed_epoch
 from sentinel_probe_sdk.otlp.export import (
     ExportOptions,
     OtlpClient,
@@ -155,4 +156,6 @@ __all__ = [
     "tier_for_handle",
     "time_to_nanoseconds",
     "to_big_int",
+    "save_sealed_epoch",
+    "take_sealed_epoch",
 ]

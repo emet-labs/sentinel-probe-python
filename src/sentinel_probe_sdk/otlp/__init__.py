@@ -4,6 +4,7 @@ Traces go to Sentinel's ``/v1/traces``. Completeness goes to ``/v1/logs``.
 Verdict, EventFilter, and DecideResponse come back to the receiver on ``127.0.0.1``.
 """
 
+from sentinel_probe_sdk.otlp.epoch_state import save_sealed_epoch, take_sealed_epoch
 from sentinel_probe_sdk.otlp.errors import (
     DecideNotDialed,
     DecisionTimeout,
@@ -32,4 +33,6 @@ __all__ = [
     "UnspecifiedDecisionAction",
     "UnsupportedEncoding",
     "producer_completeness_signal",
+    "save_sealed_epoch",
+    "take_sealed_epoch",
 ]
