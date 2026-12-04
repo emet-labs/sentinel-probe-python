@@ -10,7 +10,7 @@ from sentinel.model.v1 import filter_pb2
 
 from sentinel_probe_sdk.client.filter_store import FilterStore
 
-ROOT = Path(__file__).resolve().parents[3] / "testdata" / "probe-sdk-conformance"
+ROOT = Path(__file__).resolve().parents[1] / "testdata" / "probe-sdk-conformance"
 
 
 def _pairs(pairs):

@@ -16,7 +16,7 @@ from sentinel_probe_sdk.enforcement.gate import Deps, Options, gate
 from sentinel_probe_sdk.int128 import from_big_int, to_big_int
 from sentinel_probe_sdk.otlp.wire import decode_return_logs
 
-ROOT = Path(__file__).resolve().parents[3] / "testdata" / "probe-sdk-conformance"
+ROOT = Path(__file__).resolve().parents[1] / "testdata" / "probe-sdk-conformance"
 DECIMAL = re.compile(r"^(0|-?[1-9][0-9]*)$")
 
 

@@ -18,7 +18,7 @@ from sentinel_probe_sdk.int128 import to_big_int
 from sentinel_probe_sdk.otlp.heartbeat import FILTER_EPOCH_REGRESSED, CompletenessHeartbeat
 from sentinel_probe_sdk.otlp.partial_success import UndecodableResponse, rejected_spans
 
-ROOT = Path(__file__).resolve().parents[3] / "testdata" / "probe-sdk-conformance"
+ROOT = Path(__file__).resolve().parents[1] / "testdata" / "probe-sdk-conformance"
 
 SCENARIO_KEYS = {"id", "start", "steps"}
 ACTIVE = common_pb2.SourceActivityState.Value("SOURCE_ACTIVITY_STATE_ACTIVE")

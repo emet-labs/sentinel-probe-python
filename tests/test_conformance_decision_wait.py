@@ -19,7 +19,7 @@ from sentinel_probe_sdk.enforcement.gate import Deps, Options, gate
 from sentinel_probe_sdk.otlp.receiver import LogReceiver
 from sentinel_probe_sdk.otlp.wire import decode_return_logs
 
-ROOT = Path(__file__).resolve().parents[3] / "testdata" / "probe-sdk-conformance"
+ROOT = Path(__file__).resolve().parents[1] / "testdata" / "probe-sdk-conformance"
 ANCHOR_NS = 1_000_000_000
 OUTCOMES = {
     "permit": "PERMIT",
