@@ -25,6 +25,15 @@ class DecisionTimeout(Exception):
     """The log receiver did not produce a DecideResponse inside the remaining budget."""
 
 
+class LogReceiverClosed(Exception):
+    """The log receiver was closed before a DecideResponse answered the wait.
+
+    ``close()`` fails every pending wait, and an ask made after it fails at once unless an
+    answer was already stored. The gate applies its fail mode; a closed receiver is never
+    a permit.
+    """
+
+
 class RejectedLog(Exception):
     """One OTLP log record is not a Verdict, EventFilter, or DecideResponse."""
 

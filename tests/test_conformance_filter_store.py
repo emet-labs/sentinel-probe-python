@@ -1,4 +1,4 @@
-"""The filter_store suite (manifest-v1.json, 1.4.0) through the production FilterStore.
+"""The filter_store suite (manifest-v1.json, 1.5.0) through the production FilterStore.
 
 Epochs are decimal strings parsed with ``int``, so the full unsigned 64-bit range is exact.
 """
@@ -39,7 +39,7 @@ def _build(fixture):
 
 def test_filter_store_vectors_replay_the_production_store():
     manifest = _load("manifest-v1.json")
-    assert manifest["format_version"] == "1.4.0"
+    assert manifest["format_version"] == "1.5.0"
     paths = [entry["path"] for entry in manifest["suites"] if entry["kind"] == "filter_store"]
     assert len(paths) == 1
     suite = _load(paths[0])

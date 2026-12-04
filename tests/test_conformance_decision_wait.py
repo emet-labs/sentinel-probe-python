@@ -1,11 +1,13 @@
-"""The decision_wait suite (manifest-v1.json, 1.4.0) through the production receiver.
+"""The decision_wait suite (manifest-v1.json, 1.5.0) through the production receiver.
 
 The receiver has no timer: a wait reads its injected ``now_ns`` clock. The first read is the
 arm (the anchor). ``deliver`` calls ``accept()`` with the answer golden on that read.
 ``expire`` scripts the reads that follow as ``anchor + armed - 1`` (twice: the budget check
 and the wait slice), then ``anchor + armed``, so the wait expires exactly at the armed
 budget and not before. When the delivered answer is for the request, the expire reads are
-never consumed. No test reads a wall clock.
+never consumed. ``close`` calls ``close()`` on that first read, so only the arm is read.
+An adapter case with ``asks`` asks that many times; only the first may read the clock.
+No test reads a wall clock.
 """
 
 import json
@@ -47,11 +49,11 @@ def _load(relative):
 
 def _suite():
     manifest = _load("manifest-v1.json")
-    assert manifest["format_version"] == "1.4.0"
+    assert manifest["format_version"] == "1.5.0"
     paths = [entry["path"] for entry in manifest["suites"] if entry["kind"] == "decision_wait"]
     assert len(paths) == 1
     suite = _load(paths[0])
-    assert suite["format_version"] == "1.2.0"
+    assert suite["format_version"] == "1.5.0"
     assert suite["kind"] == "decision_wait"
     assert suite["cases"]
     return suite
@@ -60,10 +62,11 @@ def _suite():
 class _WaitClock:
     """The scripted receiver clock described in the module docstring."""
 
-    def __init__(self, vector, answers_request, deliver):
+    def __init__(self, vector, answers_request, deliver, close):
         self._vector = vector
         self._answers_request = answers_request
         self._deliver = deliver
+        self._close = close
         armed = vector["expected"]["armed_wait_ns"]
         self._reads = []
         if armed is not None:
@@ -72,18 +75,26 @@ class _WaitClock:
             if "expire" in vector["on_wait"]:
                 self._reads += [ANCHOR_NS + armed - 1, ANCHOR_NS + armed - 1, ANCHOR_NS + armed]
         self.consumed = 0
+        # The adapter turns any exception, this one included, into an error outcome, so an
+        # over-read is recorded here and fails assert_consumed rather than passing as "error".
+        self.exhausted = False
 
     def __call__(self):
-        assert self.consumed < len(self._reads), f"{self._vector['id']}: wait clock exhausted"
+        if self.consumed >= len(self._reads):
+            self.exhausted = True
+            raise AssertionError(f"{self._vector['id']}: wait clock exhausted")
         value = self._reads[self.consumed]
         if self.consumed == 0 and self._vector["on_wait"][:1] == ["deliver"]:
             self._deliver()
+        if self.consumed == 0 and self._vector["on_wait"] == ["close"]:
+            self._close()
         self.consumed += 1
         return value
 
     def assert_consumed(self):
         """Never armed reads nothing; an answered arm reads once; otherwise every read."""
         vector = self._vector
+        assert not self.exhausted, f"{vector['id']}: wait clock read past its script"
         if vector["expected"]["armed_wait_ns"] is None:
             want = 0
         elif vector["on_wait"][0] == "deliver" and self._answers_request:
@@ -107,6 +118,7 @@ def _harness(vector):
         vector,
         _answer_request_id(answer) == vector["request_id"],
         lambda: receivers[0].accept(answer),
+        lambda: receivers[0].close(),
     )
     receiver = LogReceiver(now_ns=clock)
     receivers.append(receiver)
@@ -205,9 +217,12 @@ def test_decision_wait_adapter_cases_run_against_the_receiver():
             budget = vector["remaining_transport_budget_ns"]
             if budget is not None:
                 request.remaining_transport_budget_nanoseconds = int(budget)
-            response, error = decide(request)
-            result = "error" if error is not None else ACTIONS.get(response.action, "unexpected")
-            assert result == vector["expected"]["result"], vector["id"]
+            for _ in range(int(vector.get("asks", "1"))):
+                response, error = decide(request)
+                result = (
+                    "error" if error is not None else ACTIONS.get(response.action, "unexpected")
+                )
+                assert result == vector["expected"]["result"], vector["id"]
             clock.assert_consumed()
         finally:
             receiver.close()

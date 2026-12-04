@@ -59,6 +59,9 @@ def load(relative):
     elif version == "1.3.0":
         if value["kind"] != "sequence_completeness":
             raise Rejected("unknown-token")
+    elif version == "1.5.0":
+        if value["kind"] != "decision_wait":
+            raise Rejected("unknown-token")
     else:
         raise Rejected("version")
     ids = [case.get("id") for case in value["cases"]]
@@ -79,7 +82,7 @@ def load(relative):
 
 def test_manifest_dispatches_every_known_suite():
     manifest = json.loads((ROOT / "manifest-v1.json").read_text(encoding="utf-8"))
-    assert manifest["format_version"] == "1.4.0"
+    assert manifest["format_version"] == "1.5.0"
     assert [entry["kind"] for entry in manifest["suites"]] == [
         "spec_match",
         "int128",

@@ -15,11 +15,12 @@ import ipaddress
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Set
 
 from sentinel_probe_sdk.enforcement.budget import remaining_budget_ns, wait_slice_ns
 from sentinel_probe_sdk.otlp.errors import (
     DecisionTimeout,
+    LogReceiverClosed,
     RejectedLog,
     UnspecifiedDecisionAction,
     UnsupportedEncoding,
@@ -28,6 +29,9 @@ from sentinel_probe_sdk.otlp.wire import DECIDE_TYPE, FILTER_TYPE, VERDICT_TYPE,
 
 _MISSING = object()
 _WAIT_CEILING_NS = 50_000_000
+# A remaining budget under 1 ms counts as elapsed (#536): TypeScript and Elixir timers
+# cannot wait less, and waiting past the budget is worse than failing early.
+_MIN_WAIT_NS = 1_000_000
 
 
 class LogReceiver:
@@ -55,7 +59,8 @@ class LogReceiver:
         self._filters = []
         self._listeners: List[Callable] = []
         self._ready = {}
-        self._waiters = {}
+        self._waiters: Dict[str, Set[threading.Event]] = {}
+        self._closed = False
         server_class = _Server6 if _is_ipv6(host) else _Server4
         self._httpd = server_class((host, port), _Handler)
         self._httpd.receiver = self
@@ -91,6 +96,16 @@ class LogReceiver:
         return self
 
     def close(self) -> None:
+        """Fail every pending decision wait, then stop serving.
+
+        A wait that is pending raises ``LogReceiverClosed``, and so does a later ask
+        unless an answer for its id was already stored. Closing twice is harmless.
+        """
+        with self._lock:
+            self._closed = True
+            waiters = [event for events in self._waiters.values() for event in events]
+        for event in waiters:
+            event.set()
         # shutdown waits until serve_forever is in its loop. Calling it before
         # start deadlocks, so only the running thread is asked to stop.
         if self._thread is not None:
@@ -132,8 +147,7 @@ class LogReceiver:
                     accepted_filters.append(item.message)
                 elif item.payload_type == DECIDE_TYPE:
                     self._ready[item.message.request_id] = item.message
-                    waiter = self._waiters.get(item.message.request_id)
-                    if waiter is not None:
+                    for waiter in self._waiters.get(item.message.request_id, ()):
                         waiter.set()
             listeners = list(self._listeners)
         for event_filter in accepted_filters:
@@ -144,40 +158,60 @@ class LogReceiver:
         """Block until the matching DecideResponse arrives or the budget is exhausted.
 
         ``now_ns`` defaults to the receiver's clock (``time.monotonic_ns`` unless the
-        constructor was given one). A stored answer wins before any clock read. An absent
-        or zero budget does not wait and reads no clock. The budget arithmetic is
+        constructor was given one). A stored answer (the latest for the id) wins before any
+        clock read and is kept for later asks; a stored decode refusal fails the same way.
+        A closed receiver raises ``LogReceiverClosed``. An absent budget, or one under 1 ms,
+        has elapsed: it does not wait and reads no clock. The budget arithmetic is
         ``remaining_budget_ns``: an exhausted budget raises ``DecisionTimeout`` and does
-        not return a permit.
+        not return a permit. Any number of asks may wait on one id; one answer releases
+        them all, and an expiry releases only its own.
         """
         if now_ns is None:
             now_ns = self._now_ns
+        waitable = budget_ns is not None and budget_ns >= _MIN_WAIT_NS
         event = threading.Event()
         with self._lock:
-            self._waiters[request_id] = event
-            pending = self._ready.pop(request_id, _MISSING)
+            pending = self._ready.get(request_id, _MISSING)
+            closed = self._closed
+            registered = pending is _MISSING and not closed and waitable
+            if registered:
+                self._waiters.setdefault(request_id, set()).add(event)
         if pending is not _MISSING:
             return _unwrap(pending)
-        if not budget_ns:
+        if closed:
+            raise LogReceiverClosed(request_id)
+        if not registered:
             raise DecisionTimeout(request_id)
-        anchor = now_ns()
-        while True:
-            if event.is_set():
-                with self._lock:
-                    pending = self._ready.pop(request_id, _MISSING)
-                if pending is not _MISSING:
-                    return _unwrap(pending)
-            if remaining_budget_ns(anchor, budget_ns, now_ns()) == 0:
-                raise DecisionTimeout(request_id)
-            slice_ns = wait_slice_ns(anchor, budget_ns, now_ns(), _WAIT_CEILING_NS)
-            if slice_ns == 0:
-                raise DecisionTimeout(request_id)
-            event.wait(timeout=slice_ns / 1_000_000_000)
+        try:
+            anchor = now_ns()
+            while True:
+                if event.is_set():
+                    with self._lock:
+                        pending = self._ready.get(request_id, _MISSING)
+                        closed = self._closed
+                    if pending is not _MISSING:
+                        return _unwrap(pending)
+                    if closed:
+                        raise LogReceiverClosed(request_id)
+                if remaining_budget_ns(anchor, budget_ns, now_ns()) == 0:
+                    raise DecisionTimeout(request_id)
+                slice_ns = wait_slice_ns(anchor, budget_ns, now_ns(), _WAIT_CEILING_NS)
+                if slice_ns == 0:
+                    raise DecisionTimeout(request_id)
+                event.wait(timeout=slice_ns / 1_000_000_000)
+        finally:
+            with self._lock:
+                events = self._waiters.get(request_id)
+                if events is not None:
+                    events.discard(event)
+                    if not events:
+                        del self._waiters[request_id]
 
     def _fail(self, request_id: str, error: Exception) -> None:
         with self._lock:
             self._ready[request_id] = error
-            waiter = self._waiters.get(request_id)
-        if waiter is not None:
+            waiters = list(self._waiters.get(request_id, ()))
+        for waiter in waiters:
             waiter.set()
 
 

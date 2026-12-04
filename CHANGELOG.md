@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Breaking
+
+- `LogReceiver.wait_for_decision` can raise the new `LogReceiverClosed` (#536). A wait pending
+  when `close()` runs, or an ask after it with no stored answer, raised `DecisionTimeout` after
+  its budget before; a direct caller that catches only `DecisionTimeout` must catch it too. The
+  receiver-backed `ProbeClient.decide_func()` returns it as an error, so the gate applies its
+  fail mode.
+
+### Changed
+
+- Decision waits match the other Probe SDKs (#536). Any number of asks may wait on one request
+  id: one DecideResponse releases them all, and an expiry releases only its own. A stored answer
+  is kept for later asks, and the latest answer for an id wins. `LogReceiver.close()` fails
+  every pending wait with the new `LogReceiverClosed` (exported from
+  `sentinel_probe_sdk.otlp`), and an ask after close fails at once unless an answer is already
+  stored. A remaining Transport Budget under 1 ms counts as elapsed: no wait, no clock read.
+
 ## 0.2.0 - 2026-12-03
 
 Pre-MVP milestone 1.
