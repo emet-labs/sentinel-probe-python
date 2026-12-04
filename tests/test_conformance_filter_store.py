@@ -1,4 +1,4 @@
-"""The filter_store suite (manifest-v1.json, 1.5.0) through the production FilterStore.
+"""The filter_store suite (manifest-v1.json, 1.6.0) through the production FilterStore.
 
 Epochs are decimal strings parsed with ``int``, so the full unsigned 64-bit range is exact.
 """
@@ -6,6 +6,7 @@ Epochs are decimal strings parsed with ``int``, so the full unsigned 64-bit rang
 import json
 from pathlib import Path
 
+from conformance_report import write_report
 from sentinel.model.v1 import filter_pb2
 
 from sentinel_probe_sdk.client.filter_store import FilterStore
@@ -39,13 +40,14 @@ def _build(fixture):
 
 def test_filter_store_vectors_replay_the_production_store():
     manifest = _load("manifest-v1.json")
-    assert manifest["format_version"] == "1.5.0"
+    assert manifest["format_version"] == "1.6.0"
     paths = [entry["path"] for entry in manifest["suites"] if entry["kind"] == "filter_store"]
     assert len(paths) == 1
     suite = _load(paths[0])
     assert suite["format_version"] == "1.2.0"
     assert suite["kind"] == "filter_store"
     assert suite["cases"]
+    executed = []
     for vector in suite["cases"]:
         applied = None if vector["initial"] is None else _build(vector["initial"])
         store = FilterStore(applied)
@@ -75,3 +77,5 @@ def test_filter_store_vectors_replay_the_production_store():
             want_epoch = _epoch(expected["held"]["epoch"])
             assert held.HasField("epoch") is (want_epoch is not None), at
             assert store.epoch() == want_epoch, at
+        executed.append(vector["id"])
+    write_report("filter_store", "vectors", suite["format_version"], executed)

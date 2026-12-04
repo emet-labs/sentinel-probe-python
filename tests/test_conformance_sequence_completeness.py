@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
+from conformance_report import write_report
 from sentinel.model.v1 import common_pb2
 
 from sentinel_probe_sdk.emission.sequence import SequenceAllocator, SequenceError, Slot
@@ -39,7 +40,7 @@ def _load(relative):
 
 def _suite():
     manifest = _load("manifest-v1.json")
-    assert manifest["format_version"] == "1.5.0"
+    assert manifest["format_version"] == "1.6.0"
     paths = [
         entry["path"] for entry in manifest["suites"] if entry["kind"] == "sequence_completeness"
     ]
@@ -70,6 +71,7 @@ def test_partial_success(case):
             rejected_spans(body)
     else:
         assert rejected_spans(body) == int(case["rejected_spans"])
+    write_report("sequence_completeness", case["id"], SUITE["format_version"], [case["id"]])
 
 
 def _optional(value):
@@ -235,3 +237,4 @@ def test_scenario(case):
                 allocator, heartbeat = pair(_optional(step["epoch"]), previous_epoch)
         else:
             pytest.fail(f"{label}: unknown op")
+    write_report("sequence_completeness", case["id"], SUITE["format_version"], [case["id"]])

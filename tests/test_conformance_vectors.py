@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 import pytest
+from conformance_report import write_report
 from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
 from sentinel.model.v1 import common_pb2, event_pb2, filter_pb2, verdict_pb2
@@ -14,6 +15,7 @@ from sentinel_probe_sdk._internal.specmatch import selects
 from sentinel_probe_sdk.emission.span_to_event import SpanRejected, event_from_ended_span
 from sentinel_probe_sdk.enforcement.gate import Deps, Options, gate
 from sentinel_probe_sdk.int128 import from_big_int, to_big_int
+from sentinel_probe_sdk.otlp import UnspecifiedDecisionAction
 from sentinel_probe_sdk.otlp.wire import decode_return_logs
 
 ROOT = Path(__file__).resolve().parents[3] / "testdata" / "probe-sdk-conformance"
@@ -62,6 +64,9 @@ def load(relative):
     elif version == "1.5.0":
         if value["kind"] != "decision_wait":
             raise Rejected("unknown-token")
+    elif version == "1.6.0":
+        if value["kind"] not in {"decision_wait", "otlp_signal"}:
+            raise Rejected("unknown-token")
     else:
         raise Rejected("version")
     ids = [case.get("id") for case in value["cases"]]
@@ -82,7 +87,7 @@ def load(relative):
 
 def test_manifest_dispatches_every_known_suite():
     manifest = json.loads((ROOT / "manifest-v1.json").read_text(encoding="utf-8"))
-    assert manifest["format_version"] == "1.5.0"
+    assert manifest["format_version"] == "1.6.0"
     assert [entry["kind"] for entry in manifest["suites"]] == [
         "spec_match",
         "int128",
@@ -106,6 +111,7 @@ def test_shared_malformed_corpus_is_rejected_by_category():
 
 def test_spec_match_vectors():
     suite = load("spec-match-v1.json")
+    executed = []
     for vector in suite["cases"]:
         spec = filter_pb2.SpecificationFilter()
         match = vector["specification_filter"]["event_match"]
@@ -119,10 +125,13 @@ def test_spec_match_vectors():
             )
         event = event_pb2.ProducerEvent(kind=vector["producer_event"]["kind"])
         assert selects(spec, event) is vector["expected"], vector["id"]
+        executed.append(vector["id"])
+    write_report("spec_match", "vectors", suite["format_version"], executed)
 
 
 def test_int128_vectors_assert_words_and_independent_decode():
     suite = load("int128-v1.json")
+    executed = []
     for vector in suite["cases"]:
         value = int(vector["value"])
         encoded = from_big_int(value)
@@ -130,10 +139,13 @@ def test_int128_vectors_assert_words_and_independent_decode():
         assert encoded.low == int(vector["low"]), vector["id"]
         words = common_pb2.Int128(high=int(vector["high"]), low=int(vector["low"]))
         assert to_big_int(words) == value, vector["id"]
+        executed.append(vector["id"])
+    write_report("int128", "vectors", suite["format_version"], executed)
 
 
 def test_enforcement_gate_vectors_execute_production_gate():
     suite = load("enforcement-gate-v1.json")
+    executed = []
     actions = {
         "permit": "DECISION_ACTION_PERMIT",
         "deny": "DECISION_ACTION_DENY",
@@ -231,6 +243,8 @@ def test_enforcement_gate_vectors_execute_production_gate():
                 assert not request.HasField("remaining_transport_budget_nanoseconds")
             else:
                 assert request.remaining_transport_budget_nanoseconds == int(expected_budget)
+        executed.append(vector["id"])
+    write_report("enforcement_gate", "vectors", suite["format_version"], executed)
 
 
 _ACTIVITIES = {
@@ -329,15 +343,17 @@ def _string_attr(record, key):
 
 def test_otlp_signal_vectors_decode_events_and_messages():
     suite = json.loads((ROOT / "otlp-signal-v1.json").read_text(encoding="utf-8"))
-    assert suite["format_version"] == "1.1.0"
+    assert suite["format_version"] == "1.6.0"
     assert suite["kind"] == "otlp_signal"
     ids = [case["id"] for case in suite["cases"]]
     assert len(ids) == len(set(ids))
+    executed = []
     for case in suite["cases"]:
         body = _otlp_bytes(case["path"])
         if case["signal"] == "trace" and case.get("reject") is True:
             with pytest.raises(SpanRejected):
                 _trace_events(body)
+            executed.append(case["id"])
             continue
         if case["signal"] == "trace":
             events = _trace_events(body)
@@ -348,6 +364,7 @@ def test_otlp_signal_vectors_decode_events_and_messages():
                 assert event.sequence.epoch == int(want["sequence_epoch"]), case["id"]
                 assert event.sequence.sequence == int(want["sequence_number"]), case["id"]
                 assert list(event.causal_predecessor_ids) == want["predecessors"], case["id"]
+            executed.append(case["id"])
             continue
         if case["signal"] == "completeness":
             record = _one_log(body)
@@ -388,6 +405,14 @@ def test_otlp_signal_vectors_decode_events_and_messages():
                 assert signal.superseded is want["superseded"]
             if "sealed_at_ns" in want:
                 assert to_big_int(signal.sealed_at.nanoseconds) == int(want["sealed_at_ns"])
+            executed.append(case["id"])
+            continue
+        if case.get("reject") is True:
+            # An unspecified DecideResponse action rejects the whole export (#489).
+            assert case["signal"] == "decide_response", case["id"]
+            with pytest.raises(UnspecifiedDecisionAction):
+                decode_return_logs(body)
+            executed.append(case["id"])
             continue
         decoded = decode_return_logs(body)
         assert len(decoded) == 1, case["id"]
@@ -397,6 +422,7 @@ def test_otlp_signal_vectors_decode_events_and_messages():
             assert decoded[0].payload_type == "sentinel.model.v1.Verdict"
             assert message.id == want["id"]
             assert verdict_pb2.VerdictOutcome.Name(message.outcome) == _OUTCOMES[want["outcome"]]
+            executed.append(case["id"])
             continue
         if case["signal"] == "event_filter":
             want = case["event_filter"]
@@ -405,6 +431,7 @@ def test_otlp_signal_vectors_decode_events_and_messages():
             assert [spec.specification_id for spec in message.specifications] == want[
                 "specification_ids"
             ]
+            executed.append(case["id"])
             continue
         want = case["decide_response"]
         assert decoded[0].payload_type == "sentinel.probe.v1.DecideResponse"
@@ -414,3 +441,5 @@ def test_otlp_signal_vectors_decode_events_and_messages():
             (spec.specification_id, decision_pb2.DecisionAction.Name(spec.action))
             for spec in message.specifications
         ] == [(spec["id"], _ACTIONS[spec["action"]]) for spec in want["specifications"]]
+        executed.append(case["id"])
+    write_report("otlp_signal", "vectors", suite["format_version"], executed)

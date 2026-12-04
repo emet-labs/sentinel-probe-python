@@ -1,4 +1,4 @@
-"""The decision_wait suite (manifest-v1.json, 1.5.0) through the production receiver.
+"""The decision_wait suite (manifest-v1.json, 1.6.0) through the production receiver.
 
 The receiver has no timer: a wait reads its injected ``now_ns`` clock. The first read is the
 arm (the anchor). ``deliver`` calls ``accept()`` with the answer golden on that read.
@@ -7,17 +7,21 @@ and the wait slice), then ``anchor + armed``, so the wait expires exactly at the
 budget and not before. When the delivered answer is for the request, the expire reads are
 never consumed. ``close`` calls ``close()`` on that first read, so only the arm is read.
 An adapter case with ``asks`` asks that many times; only the first may read the clock.
+``expected.delivery`` is how ``accept()`` took every delivery: it returns when "accepted" and
+raises ``UnspecifiedDecisionAction`` when "refused"; null means no step delivers.
 No test reads a wall clock.
 """
 
 import json
 from pathlib import Path
 
+from conformance_report import write_report
 from sentinel.model.v1 import event_pb2, filter_pb2
 from sentinel.probe.v1 import decision_pb2
 
 from sentinel_probe_sdk.client.probe_client import Config, ProbeClient
 from sentinel_probe_sdk.enforcement.gate import Deps, Options, gate
+from sentinel_probe_sdk.otlp import UnspecifiedDecisionAction
 from sentinel_probe_sdk.otlp.receiver import LogReceiver
 from sentinel_probe_sdk.otlp.wire import decode_return_logs
 
@@ -49,11 +53,11 @@ def _load(relative):
 
 def _suite():
     manifest = _load("manifest-v1.json")
-    assert manifest["format_version"] == "1.5.0"
+    assert manifest["format_version"] == "1.6.0"
     paths = [entry["path"] for entry in manifest["suites"] if entry["kind"] == "decision_wait"]
     assert len(paths) == 1
     suite = _load(paths[0])
-    assert suite["format_version"] == "1.5.0"
+    assert suite["format_version"] == "1.6.0"
     assert suite["kind"] == "decision_wait"
     assert suite["cases"]
     return suite
@@ -107,26 +111,54 @@ class _WaitClock:
 
 
 def _answer_request_id(answer):
-    (item,) = decode_return_logs(answer)
+    try:
+        (item,) = decode_return_logs(answer)
+    except UnspecifiedDecisionAction as refusal:
+        return refusal.request_id
     return item.message.request_id
+
+
+class _Deliveries:
+    """Records how ``accept()`` took each delivery: "accepted" or "refused"."""
+
+    def __init__(self, answer):
+        self._answer = answer
+        self.receiver = None
+        self.taken = []
+
+    def __call__(self):
+        try:
+            self.receiver.accept(self._answer)
+        except UnspecifiedDecisionAction:
+            self.taken.append("refused")
+        else:
+            self.taken.append("accepted")
+
+    def assert_delivery(self, vector):
+        want = vector["expected"]["delivery"]
+        if want is None:
+            assert self.taken == [], vector["id"]
+        else:
+            assert self.taken, vector["id"]
+            assert all(taken == want for taken in self.taken), (vector["id"], self.taken)
 
 
 def _harness(vector):
     answer = (ROOT / vector["answer"]).read_bytes()
-    receivers = []
+    deliveries = _Deliveries(answer)
     clock = _WaitClock(
         vector,
         _answer_request_id(answer) == vector["request_id"],
-        lambda: receivers[0].accept(answer),
-        lambda: receivers[0].close(),
+        deliveries,
+        lambda: deliveries.receiver.close(),
     )
     receiver = LogReceiver(now_ns=clock)
-    receivers.append(receiver)
+    deliveries.receiver = receiver
     for step in vector["before_ask"]:
         assert step == "deliver"
-        receiver.accept(answer)
+        deliveries()
     probe = ProbeClient(Config(source_handle="fixture-source"), log_receiver=receiver)
-    return receiver, clock, probe.decide_func()
+    return receiver, clock, probe.decide_func(), deliveries
 
 
 def _filter(fixture_filter):
@@ -157,10 +189,12 @@ def _filter(fixture_filter):
 
 
 def test_decision_wait_gate_cases_run_the_receiver_backed_adapter():
-    cases = [vector for vector in _suite()["cases"] if vector["via"] == "gate"]
+    suite = _suite()
+    cases = [vector for vector in suite["cases"] if vector["via"] == "gate"]
     assert cases
+    executed = []
     for vector in cases:
-        receiver, clock, decide = _harness(vector)
+        receiver, clock, decide, deliveries = _harness(vector)
         try:
             event_filter, accepted = _filter(vector["filter"])
             reads = [int(value) for value in vector["clock_reads_ns"]]
@@ -203,15 +237,20 @@ def test_decision_wait_gate_cases_run_the_receiver_backed_adapter():
                 expected["remaining_transport_budget_ns"]
             ), vector["id"]
             clock.assert_consumed()
+            deliveries.assert_delivery(vector)
         finally:
             receiver.close()
+        executed.append(vector["id"])
+    write_report("decision_wait", "gate", suite["format_version"], executed)
 
 
 def test_decision_wait_adapter_cases_run_against_the_receiver():
-    cases = [vector for vector in _suite()["cases"] if vector["via"] == "adapter"]
+    suite = _suite()
+    cases = [vector for vector in suite["cases"] if vector["via"] == "adapter"]
     assert cases
+    executed = []
     for vector in cases:
-        receiver, clock, decide = _harness(vector)
+        receiver, clock, decide, deliveries = _harness(vector)
         try:
             request = decision_pb2.DecideRequest(request_id=vector["request_id"])
             budget = vector["remaining_transport_budget_ns"]
@@ -224,5 +263,8 @@ def test_decision_wait_adapter_cases_run_against_the_receiver():
                 )
                 assert result == vector["expected"]["result"], vector["id"]
             clock.assert_consumed()
+            deliveries.assert_delivery(vector)
         finally:
             receiver.close()
+        executed.append(vector["id"])
+    write_report("decision_wait", "adapter", suite["format_version"], executed)
