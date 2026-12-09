@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 _MANIFEST = (
-    Path(__file__).resolve().parents[3] / "testdata" / "probe-sdk-conformance" / "manifest-v1.json"
+    Path(__file__).resolve().parents[1] / "testdata" / "probe-sdk-conformance" / "manifest-v1.json"
 )
 _PART = re.compile(r"^[A-Za-z0-9._-]+$")
 

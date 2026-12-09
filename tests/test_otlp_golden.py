@@ -22,7 +22,7 @@ from sentinel_probe_sdk.otlp.wire import (
     encode_completeness_export,
 )
 
-_ROOT = Path(__file__).resolve().parents[3]
+_ROOT = Path(__file__).resolve().parents[1]
 _GOLDEN = _ROOT / "testdata" / "otlp"
 _WHEN = 1_700_000_000_000_000_000
 
