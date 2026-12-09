@@ -7,7 +7,7 @@ name = "sentinel-probe-sdk"
 version = "0.2.1"
 description = "Python Probe SDK for Sentinel — filter projection, enforcement gate, emission, and probe-client."
 requires-python = ">=3.9"
-license = { text = "Proprietary" }
+license = { text = "MPL-2.0" }
 authors = [{ name = "Emet Labs" }]
 dependencies = [
     # Matches BSR plugin buf.build/protocolbuffers/python:v33.4 generator output.
